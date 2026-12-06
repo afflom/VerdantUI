@@ -1,1 +1,24 @@
-{"schema":"verdant/thread-event/1","threadId":"thr-72ebd27b00db","kind":"approval","at":"2026-12-04T23:57:51.539Z","senderPrismId":"prism:afflom-27bcb0c3","senderKind":"human","mlsEpoch":17,"body":"Approved","data":{"proposalDigest":"verdantui-v0.18.32@99e692d4969ae4b2ae3a05f602ba07babf607714+mcp.sha256-d700cf9035d23574d73eebd9334b157c5e3803b2d39b4707316ef6ca4308b537","decision":"grant"},"id":"evt-1bf64aa7b485","digest":"blake3:1bf64aa7b4855ec10a8d83649b70eadad23b3ee386fcf8b89856a4b7e3dbf423","signatureHex":"73f461f26e3ba5b7f948a50e48797c5a12f8ed0f21c86610274e18e2a5b631b9cc115e5e6ab02abcdff6ebb5a12ea0b7a41ac3a5afabdaa4a20949f11711e487","publicKeyJwk":{"kty":"EC","crv":"P-256","x":"uBtD5UjZQyIbiVXBH0_qRVCDGnXhv6efSEo7okP67_I","y":"yuIYL0qt0WCuwx7hO7zzKva2WUM-thtxaj8Lmm0WWV4","ext":true}}
+{
+  "schema": "verdant/thread-event/1",
+  "threadId": "thr-72ebd27b00db",
+  "kind": "approval",
+  "at": "2026-12-06T09:41:03.764Z",
+  "senderPrismId": "prism:afflom-27bcb0c3",
+  "senderKind": "human",
+  "mlsEpoch": 18,
+  "body": "Approved",
+  "data": {
+    "proposalDigest": "verdantui-v0.18.33@081c393ab32853ec4942f3387941e918ab459b82+mcp.sha256-8a358c139539a77df38827e4042667b3683e32c66c8b1f76601894563330312b",
+    "decision": "grant"
+  },
+  "id": "evt-695b92492064",
+  "digest": "blake3:695b92492064edb680539286797b08dc485a7b456332723adcb93311957f521b",
+  "signatureHex": "fbc4c8b077f6c267117f64402e8dbd8d3522751a921f265e3dbc365382d9c88863412ab35f025642e6c8b637c13f52a69b1877faea8fdca84d2bda2bfab73c94",
+  "publicKeyJwk": {
+    "kty": "EC",
+    "crv": "P-256",
+    "x": "uBtD5UjZQyIbiVXBH0_qRVCDGnXhv6efSEo7okP67_I",
+    "y": "yuIYL0qt0WCuwx7hO7zzKva2WUM-thtxaj8Lmm0WWV4",
+    "ext": true
+  }
+}

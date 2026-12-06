@@ -717,11 +717,8 @@ async function createSignedIpnsV2Record(opts) {
   ]);
 }
 
-// src/engine/verdantVerifiedMailboxHead.ts
-var MAX_RECORD_BYTES = 10 * 1024;
-
 // src/engine/prismIpnsRead.ts
-var MAX_RECORD_BYTES2 = 10 * 1024;
+var MAX_RECORD_BYTES = 10 * 1024;
 
 // model/verdant-bootstrap.json
 var verdant_bootstrap_default = {
@@ -964,6 +961,9 @@ var PKCS8_X25519 = unhex("302e020100300506032b656e04220420");
 var KEM = concat(utf8("KEM"), i2osp(32, 2));
 var SUITE = concat(utf8("HPKE"), i2osp(32, 2), i2osp(1, 2), i2osp(3, 2));
 
+// src/engine/verdantVerifiedMailboxHead.ts
+var MAX_RECORD_BYTES2 = 10 * 1024;
+
 // src/engine/verdantIpnsMailbox.ts
 var DEFAULT_IPNS_ROUTING_URL = DEFAULT_BOOTSTRAP_IPNS_ROUTING_URL;
 var RELEASE_STEWARD_KEYS = Object.freeze([
@@ -1167,6 +1167,16 @@ var MemoryMailboxReservationStore = class {
       this.reservations.delete(params.mailboxId);
       this.storageRemove(`res:${params.mailboxId}`);
       return nextCp;
+    });
+  }
+  async releaseReservation(mailboxId, reservationId, fenceToken) {
+    return this.runLocked(mailboxId, async () => {
+      const existing = await this.loadReservation(mailboxId);
+      if (!existing || existing.reservationId !== reservationId || existing.fenceToken !== fenceToken || existing.state !== "reserved" || existing.candidateRecordBase64 || existing.outcomeUnknown) {
+        return;
+      }
+      this.reservations.delete(mailboxId);
+      this.storageRemove(`res:${mailboxId}`);
     });
   }
   async loadCheckpoint(mailboxId) {

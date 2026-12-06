@@ -2258,16 +2258,6 @@ var init_verdantEnvelopeV2 = __esm({
   }
 });
 
-// src/engine/verdantVerifiedMailboxHead.ts
-var MAX_RECORD_BYTES2;
-var init_verdantVerifiedMailboxHead = __esm({
-  "src/engine/verdantVerifiedMailboxHead.ts"() {
-    init_verdantEnvelopeV2();
-    init_verdantOpenTransport();
-    MAX_RECORD_BYTES2 = 10 * 1024;
-  }
-});
-
 // src/generated/studio/history-identity.mjs
 async function hk(ikm, info) {
   const k = await globalThis.crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
@@ -2702,6 +2692,17 @@ var init_verdantRootIdentity = __esm({
   }
 });
 
+// src/engine/verdantVerifiedMailboxHead.ts
+var MAX_RECORD_BYTES2;
+var init_verdantVerifiedMailboxHead = __esm({
+  "src/engine/verdantVerifiedMailboxHead.ts"() {
+    init_verdantEnvelopeV2();
+    init_verdantOpenTransport();
+    init_verdantRootIdentity();
+    MAX_RECORD_BYTES2 = 10 * 1024;
+  }
+});
+
 // src/engine/verdantIpnsMailbox.ts
 async function sha256HexBytes(bytes) {
   const subtle2 = globalThis.crypto?.subtle;
@@ -3018,6 +3019,16 @@ var init_verdantIpnsMailbox = __esm({
           return nextCp;
         });
       }
+      async releaseReservation(mailboxId, reservationId, fenceToken) {
+        return this.runLocked(mailboxId, async () => {
+          const existing = await this.loadReservation(mailboxId);
+          if (!existing || existing.reservationId !== reservationId || existing.fenceToken !== fenceToken || existing.state !== "reserved" || existing.candidateRecordBase64 || existing.outcomeUnknown) {
+            return;
+          }
+          this.reservations.delete(mailboxId);
+          this.storageRemove(`res:${mailboxId}`);
+        });
+      }
       async loadCheckpoint(mailboxId) {
         const mem = this.checkpoints.get(mailboxId);
         if (mem) return mem;
@@ -3111,6 +3122,7 @@ var ENCRYPTED_CHAT_SCHEMA, SUBSTRATE_PROFILE_SCHEMA, HPKE_SUITE_ID, te4, td2;
 var init_verdantEncryptedChat = __esm({
   "src/engine/verdantEncryptedChat.ts"() {
     init_push_engine();
+    init_verdantRootIdentity();
     ENCRYPTED_CHAT_SCHEMA = "verdant/encrypted-chat/1";
     SUBSTRATE_PROFILE_SCHEMA = "verdant/substrate-profile/1";
     HPKE_SUITE_ID = "DHKEM(X25519,HKDF-SHA256)/HKDF-SHA256/ChaCha20Poly1305";
@@ -5415,7 +5427,7 @@ var ObserverStreamBus = class {
 // scripts/verdant-mcp-server.ts
 init_verdantPairedChatPush();
 
-// ../../../../../../Desktop/VerdantUI/node_modules/prism-code/src/errors.mjs
+// node_modules/prism-code/src/errors.mjs
 var PrismError = class extends Error {
   /**
    * @param {string} message
@@ -5596,7 +5608,7 @@ function fail(code, message, details) {
   throw new PrismCodeError(code, message, details);
 }
 
-// ../../../../../../Desktop/VerdantUI/node_modules/prism-code/src/blake3.mjs
+// node_modules/prism-code/src/blake3.mjs
 var IV2 = new Uint32Array([
   1779033703,
   3144134277,
@@ -5864,7 +5876,7 @@ function kappa(bytes) {
   return `blake3:${blake3Hex2(bytes)}`;
 }
 
-// ../../../../../../Desktop/VerdantUI/node_modules/prism-code/src/sha256.mjs
+// node_modules/prism-code/src/sha256.mjs
 var K = Uint32Array.of(
   1116352408,
   1899447441,
@@ -5975,7 +5987,7 @@ function sha256HexSync2(bytes) {
   return s;
 }
 
-// ../../../../../../Desktop/VerdantUI/node_modules/prism-code/src/uorc.mjs
+// node_modules/prism-code/src/uorc.mjs
 var MAGIC = Uint8Array.of(85, 79, 82, 67, 2, 1);
 var MAGIC_V6 = Uint8Array.of(85, 79, 82, 67, 2, 2);
 var SEAL_LENGTH = 32;
@@ -6095,7 +6107,7 @@ function readObjects(bytes, budget = APPLICATION_BUDGET) {
   return layout(bytes, budget).objects.map((object) => object.bytes);
 }
 
-// ../../../../../../Desktop/VerdantUI/node_modules/prism-code/src/archive.mjs
+// node_modules/prism-code/src/archive.mjs
 var MAGIC2 = "HOLO";
 var VERSION = 4;
 var MANIFEST_SCHEMA_V5 = "prism/holo/5";
@@ -6522,7 +6534,7 @@ function resolveArchiveV5(parsed) {
 }
 var encoder = new TextEncoder();
 
-// ../../../../../../Desktop/VerdantUI/node_modules/prism-code/src/capabilities.mjs
+// node_modules/prism-code/src/capabilities.mjs
 var DEFAULT_SET = "default";
 var CAPABILITY_KINDS = Object.freeze(["outbound-hosts", "key-value-stores", "variables", "providers"]);
 var ENTRY = Object.freeze({
@@ -6607,13 +6619,13 @@ function grantOf(capabilities, setName = DEFAULT_SET) {
 }
 var NO_CAPABILITIES = grantOf(null);
 
-// ../../../../../../Desktop/VerdantUI/node_modules/prism-code/src/session.mjs
+// node_modules/prism-code/src/session.mjs
 var SESSION_CONTRACT = "hologram:guest/core-wasm@2";
 var SESSION_EXPORTS = Object.freeze(["holo_alloc", "holo_step", "memory"]);
 var CHECKPOINT_CONTRACT = "hologram:guest/core-wasm@3";
 var CHECKPOINT_EXPORTS = Object.freeze(["holo_alloc", "holo_restore", "holo_state", "holo_step", "memory"]);
 
-// ../../../../../../Desktop/VerdantUI/node_modules/prism-code/src/core.mjs
+// node_modules/prism-code/src/core.mjs
 var CORE_CONTRACT = "hologram:guest/core-wasm@1";
 var REQUIRED_EXPORTS = Object.freeze({
   [CORE_CONTRACT]: ["memory", "holo_alloc", "holo_run"],
@@ -6681,7 +6693,7 @@ async function runAcceptance(vectors, dispatch) {
   return { total: vectors.length, passed: vectors.length - failed.length, failed };
 }
 
-// ../../../../../../Desktop/VerdantUI/node_modules/prism-code/src/middleware.mjs
+// node_modules/prism-code/src/middleware.mjs
 var MIDDLEWARE_STEPS = Object.freeze(["verify", "instantiate", "dispatch", "record"]);
 var PRIORITIES = ["high", "normal", "low"];
 var RELATIONS = ["before", "after"];
@@ -6830,7 +6842,7 @@ function createMiddlewareStack() {
   return new MiddlewareStack();
 }
 
-// ../../../../../../Desktop/VerdantUI/node_modules/prism-code/src/tracing.mjs
+// node_modules/prism-code/src/tracing.mjs
 var STATUS_ERROR = 2;
 var KIND_INTERNAL = 0;
 var TRACING_TAG = "tracing";
