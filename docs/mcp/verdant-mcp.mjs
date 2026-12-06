@@ -3084,11 +3084,12 @@ async function sealChatPayload(params) {
   if (entries.length === 0) {
     throw new Error("refused ERR_NO_RECIPIENT_KEYS: at least one recipient HPKE public key is required");
   }
-  const plaintext = te4.encode(JSON.stringify(params.innerPayload));
+  const defaultPlaintext = params.innerPayloadForRecipient ? null : te4.encode(JSON.stringify(params.innerPayload));
   const recipients = {};
   for (const [prismId, pkB64u] of entries) {
     const pkBytes = unb64u2(pkB64u);
-    const { enc: enc3, ct } = await sealOffer(pkBytes, plaintext);
+    const recipientPlaintext = params.innerPayloadForRecipient ? te4.encode(JSON.stringify(params.innerPayloadForRecipient(prismId))) : defaultPlaintext;
+    const { enc: enc3, ct } = await sealOffer(pkBytes, recipientPlaintext);
     recipients[prismId] = {
       enc: b64u(enc3),
       ct: b64u(ct)

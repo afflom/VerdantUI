@@ -2,6 +2,82 @@
   "schema": "verdant-ui/release-ledger/1",
   "releases": [
     {
+      "version": "0.18.35",
+      "pin": "vrel-99ca7881f9b2a796",
+      "rev": "b13c0aa7df15",
+      "commit": "e7ac3d6b712cb758ae2d6af91a28e35e0f29ee0b",
+      "issuedAt": "2026-12-06T10:22:01.994Z",
+      "stage": "production",
+      "gatesPassed": 12,
+      "gatesFailed": 0,
+      "gates": [
+        {
+          "name": "prism:build",
+          "ok": true,
+          "ms": 326
+        },
+        {
+          "name": "prism:check",
+          "ok": true,
+          "ms": 361
+        },
+        {
+          "name": "prism:vectors",
+          "ok": true,
+          "ms": 394
+        },
+        {
+          "name": "eval:surface",
+          "ok": true,
+          "ms": 671
+        },
+        {
+          "name": "eval:facets",
+          "ok": true,
+          "ms": 1616
+        },
+        {
+          "name": "ratchet",
+          "ok": true,
+          "ms": 1045
+        },
+        {
+          "name": "studio:check",
+          "ok": true,
+          "ms": 244
+        },
+        {
+          "name": "lint",
+          "ok": true,
+          "ms": 1497
+        },
+        {
+          "name": "test",
+          "ok": true,
+          "ms": 23178
+        },
+        {
+          "name": "send-receive-liveness",
+          "ok": true,
+          "ms": 644
+        },
+        {
+          "name": "test:bench",
+          "ok": true,
+          "ms": 2529
+        },
+        {
+          "name": "build:pages",
+          "ok": true,
+          "ms": 8968
+        }
+      ],
+      "mcpSha256": "6585cefb3badc2539fa86fc2d8873d6c17a9c31e8a90cb1d2bc78c22c2121683",
+      "grant": null,
+      "targets": null,
+      "overall": null
+    },
+    {
       "version": "0.18.34",
       "pin": "vrel-5a54fc0ea33adc24",
       "rev": "7279b6dc374b",
@@ -74,8 +150,35 @@
       ],
       "mcpSha256": "8a358c139539a77df38827e4042667b3683e32c66c8b1f76601894563330312b",
       "grant": null,
-      "targets": null,
-      "overall": null
+      "targets": [
+        {
+          "target": "live-browser-peers",
+          "state": "deployed",
+          "required": true
+        },
+        {
+          "target": "live-mcp-peers",
+          "state": "deployed",
+          "required": true
+        },
+        {
+          "target": "ipfs-gateway",
+          "state": "failed",
+          "reason": "ipfs-gateway quorum 0/2 [dweb-link:raw:network-error, trustless-gateway:raw:network-error, inbrowser-link:car:http-error(403)]",
+          "required": false
+        },
+        {
+          "target": "archive-tier",
+          "state": "deployed",
+          "required": false
+        },
+        {
+          "target": "github-mirror",
+          "state": "verified",
+          "required": false
+        }
+      ],
+      "overall": "degraded"
     },
     {
       "version": "0.18.33",
