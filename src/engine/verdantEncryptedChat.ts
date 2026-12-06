@@ -115,13 +115,26 @@ export async function openChatPayload<T = Record<string, unknown>>(params: {
 
 const ARCHIVE_DB_NAME = 'verdant-encrypted-archive-v1';
 const ARCHIVE_STORE_NAME = 'sealed';
+const ARCHIVE_IDB_TIMEOUT_MS = 3_000;
 const memoryArchive = new Map<string, SealedRecipientBox>();
 const memoryArchiveRetired = new Set<string>();
 
 export class EncryptedArchiveConflict extends Error {}
 
+function isNonFatalArchiveError(err: unknown): boolean {
+  if (isNonFatalCustodyStorageError(err)) return true;
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  return /timed out/i.test(msg);
+}
+
 function openArchiveDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('IndexedDB archive open timed out'));
+    }, ARCHIVE_IDB_TIMEOUT_MS);
     const req = indexedDB.open(ARCHIVE_DB_NAME, 1);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -129,9 +142,31 @@ function openArchiveDb(): Promise<IDBDatabase> {
         db.createObjectStore(ARCHIVE_STORE_NAME);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error('IndexedDB archive open failed'));
-    req.onblocked = () => reject(new Error('IndexedDB archive open blocked'));
+    req.onsuccess = () => {
+      if (settled) {
+        try {
+          req.result.close();
+        } catch {
+          // Ignore late close
+        }
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(req.result);
+    };
+    req.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(req.error ?? new Error('IndexedDB archive open failed'));
+    };
+    req.onblocked = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error('IndexedDB archive open blocked'));
+    };
   });
 }
 
@@ -199,9 +234,11 @@ export async function saveEncryptedChatArchive(
     const db = await openArchiveDb();
     await new Promise<void>((resolve, reject) => {
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       const finishResolve = () => {
         if (settled) return;
         settled = true;
+        if (timer !== null) clearTimeout(timer);
         try {
           db.close();
         } catch {
@@ -212,6 +249,7 @@ export async function saveEncryptedChatArchive(
       const finishReject = (err: unknown) => {
         if (settled) return;
         settled = true;
+        if (timer !== null) clearTimeout(timer);
         try {
           db.close();
         } catch {
@@ -220,6 +258,14 @@ export async function saveEncryptedChatArchive(
         reject(err);
       };
       const tx = db.transaction(ARCHIVE_STORE_NAME, 'readwrite', { durability: options.durability ?? 'default' });
+      timer = setTimeout(() => {
+        try {
+          tx.abort();
+        } catch {
+          // Ignore abort error
+        }
+        finishReject(new Error('IndexedDB archive put timed out'));
+      }, ARCHIVE_IDB_TIMEOUT_MS);
       const store = tx.objectStore(ARCHIVE_STORE_NAME);
       let conflict = false;
       const commit = () => {
@@ -276,7 +322,7 @@ export async function saveEncryptedChatArchive(
     options.committed?.(box.enc);
   } catch (err) {
     if (err instanceof EncryptedArchiveConflict) throw err;
-    if (isNonFatalCustodyStorageError(err)) {
+    if (isNonFatalArchiveError(err)) {
       if (guard && memoryArchive.has(admissionMarkerKey(key))) return verifyGuard();
       if (
         memoryArchive.has(key) &&
@@ -327,9 +373,11 @@ export async function loadEncryptedChatArchive<T = unknown>(
       box = await new Promise<SealedRecipientBox | null>((resolve, reject) => {
         let settled = false;
         let resultBox: SealedRecipientBox | null = null;
+        let timer: ReturnType<typeof setTimeout> | null = null;
         const finishResolve = () => {
           if (settled) return;
           settled = true;
+          if (timer !== null) clearTimeout(timer);
           try {
             db.close();
           } catch {
@@ -340,6 +388,7 @@ export async function loadEncryptedChatArchive<T = unknown>(
         const finishReject = (err: unknown) => {
           if (settled) return;
           settled = true;
+          if (timer !== null) clearTimeout(timer);
           try {
             db.close();
           } catch {
@@ -348,6 +397,14 @@ export async function loadEncryptedChatArchive<T = unknown>(
           reject(err);
         };
         const tx = db.transaction(ARCHIVE_STORE_NAME, 'readonly');
+        timer = setTimeout(() => {
+          try {
+            tx.abort();
+          } catch {
+            // Ignore abort error
+          }
+          finishReject(new Error('IndexedDB archive get timed out'));
+        }, ARCHIVE_IDB_TIMEOUT_MS);
         const req = tx.objectStore(ARCHIVE_STORE_NAME).get(key);
         req.onsuccess = () => {
           resultBox = (req.result as SealedRecipientBox | undefined) ?? null;
@@ -358,7 +415,7 @@ export async function loadEncryptedChatArchive<T = unknown>(
         tx.oncomplete = finishResolve;
       });
     } catch (error) {
-      if (strict && !isNonFatalCustodyStorageError(error)) throw error;
+      if (strict && !isNonFatalArchiveError(error)) throw error;
       box = null;
     }
   }
@@ -396,12 +453,27 @@ export async function lastEncryptedArchiveKey(prefix: string): Promise<string | 
     try {
       const range = IDBKeyRange.bound(prefix, prefix + '\uffff', true, true);
       idbLast = await new Promise<string | undefined>((resolve, reject) => {
+        let settled = false;
         const tx = db.transaction(ARCHIVE_STORE_NAME, 'readonly');
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try {
+            tx.abort();
+          } catch {
+            // Ignore abort error
+          }
+          reject(new Error('IndexedDB archive cursor timed out'));
+        }, ARCHIVE_IDB_TIMEOUT_MS);
         const request = tx.objectStore(ARCHIVE_STORE_NAME).openKeyCursor(range, 'prev');
         request.onsuccess = () => {
           const cursor = request.result;
           if (!cursor) {
-            resolve(undefined);
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(undefined);
+            }
             return;
           }
           const k = String(cursor.key);
@@ -409,16 +481,30 @@ export async function lastEncryptedArchiveKey(prefix: string): Promise<string | 
             cursor.continue();
             return;
           }
-          resolve(k);
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(k);
+          }
         };
-        request.onerror = () => reject(request.error);
-        tx.onerror = tx.onabort = () => reject(tx.error ?? request.error ?? new Error('IndexedDB key cursor failed'));
+        request.onerror = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(request.error);
+        };
+        tx.onerror = tx.onabort = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(tx.error ?? request.error ?? new Error('IndexedDB key cursor failed'));
+        };
       });
     } finally {
       db.close();
     }
   } catch (err) {
-    if (!isNonFatalCustodyStorageError(err)) throw err;
+    if (!isNonFatalArchiveError(err)) throw err;
   }
   if (idbLast && memLast) return idbLast > memLast ? idbLast : memLast;
   return idbLast ?? memLast;
@@ -439,17 +525,43 @@ export async function listEncryptedArchiveKeys(prefix: string, after = '', limit
     try {
       const range = IDBKeyRange.bound(lower, prefix + '\uffff', true, true);
       idbKeys = await new Promise<string[]>((resolve, reject) => {
+        let settled = false;
         const tx = db.transaction(ARCHIVE_STORE_NAME, 'readonly');
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try {
+            tx.abort();
+          } catch {
+            // Ignore abort error
+          }
+          reject(new Error('IndexedDB archive getAllKeys timed out'));
+        }, ARCHIVE_IDB_TIMEOUT_MS);
         const read = tx.objectStore(ARCHIVE_STORE_NAME).getAllKeys(range, limit + memoryArchiveRetired.size);
-        read.onsuccess = () => resolve(read.result.map(String));
-        read.onerror = () => reject(read.error);
-        tx.onerror = tx.onabort = () => reject(tx.error ?? read.error ?? new Error('IndexedDB getAllKeys failed'));
+        read.onsuccess = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(read.result.map(String));
+        };
+        read.onerror = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(read.error);
+        };
+        tx.onerror = tx.onabort = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(tx.error ?? read.error ?? new Error('IndexedDB getAllKeys failed'));
+        };
       });
     } finally {
       db.close();
     }
   } catch (err) {
-    if (!isNonFatalCustodyStorageError(err)) throw err;
+    if (!isNonFatalArchiveError(err)) throw err;
   }
   const merged = new Set<string>();
   for (const k of idbKeys) {

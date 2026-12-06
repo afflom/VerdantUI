@@ -13,7 +13,7 @@
  */
 
 import { sha256HexSync } from './prismStudio';
-import { vramCapacityCeiling } from './vramBackingStore';
+import { raceWithStorageTimeout, vramCapacityCeiling } from './vramBackingStore';
 
 export type CasObjectKind =
   | 'weight-slab'
@@ -141,10 +141,18 @@ export class OpfsCasBackend implements CasStorageBackend {
   private async getDir(create: boolean): Promise<FileSystemDirectoryHandle | null> {
     if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return null;
     if (!this.dirPromise) {
-      this.dirPromise = navigator.storage
-        .getDirectory()
-        .then((root) => root.getDirectoryHandle(CAS_DIR_NAME, { create }))
-        .catch(() => null);
+      this.dirPromise = (async () => {
+        try {
+          const root = await raceWithStorageTimeout(navigator.storage.getDirectory(), 2_000);
+          if (!root) return null;
+          return (await raceWithStorageTimeout(root.getDirectoryHandle(CAS_DIR_NAME, { create }), 2_000)) ?? null;
+        } catch {
+          return null;
+        }
+      })().then((dir) => {
+        if (!dir) this.dirPromise = null;
+        return dir;
+      });
     }
     return this.dirPromise;
   }
@@ -153,8 +161,10 @@ export class OpfsCasBackend implements CasStorageBackend {
     const dir = await this.getDir(false);
     if (!dir) return null;
     try {
-      const fh = await dir.getFileHandle(safeCasFileName(kappa), { create: false });
-      const file = await fh.getFile();
+      const fh = await raceWithStorageTimeout(dir.getFileHandle(safeCasFileName(kappa), { create: false }), 2_000);
+      if (!fh) return null;
+      const file = await raceWithStorageTimeout(fh.getFile(), 2_000);
+      if (!file) return null;
       return new Uint8Array(await file.arrayBuffer());
     } catch {
       return null;
@@ -164,14 +174,16 @@ export class OpfsCasBackend implements CasStorageBackend {
   async writeObject(kappa: string, bytes: Uint8Array): Promise<void> {
     const dir = await this.getDir(true);
     if (!dir) return;
-    const fh = await dir.getFileHandle(safeCasFileName(kappa), { create: true });
-    const writable = await fh.createWritable();
+    const fh = await raceWithStorageTimeout(dir.getFileHandle(safeCasFileName(kappa), { create: true }), 2_000);
+    if (!fh) return;
+    const writable = await raceWithStorageTimeout(fh.createWritable(), 2_000);
+    if (!writable) return;
     try {
       const copy = new Uint8Array(bytes.byteLength);
       copy.set(bytes);
-      await writable.write(copy);
+      await raceWithStorageTimeout(writable.write(copy), 3_000);
     } finally {
-      await writable.close();
+      await raceWithStorageTimeout(writable.close(), 2_000).catch(() => {});
     }
   }
 
@@ -185,8 +197,11 @@ export class OpfsCasBackend implements CasStorageBackend {
     const dir = await this.getDir(false);
     if (!dir) return null;
     try {
-      const fh = await dir.getFileHandle(CAS_LEDGER_FILE, { create: false });
-      const text = await (await fh.getFile()).text();
+      const fh = await raceWithStorageTimeout(dir.getFileHandle(CAS_LEDGER_FILE, { create: false }), 2_000);
+      if (!fh) return null;
+      const file = await raceWithStorageTimeout(fh.getFile(), 2_000);
+      if (!file) return null;
+      const text = await file.text();
       const parsed = JSON.parse(text) as PersistedCasLedger;
       return parsed && parsed.version === 1 ? parsed : null;
     } catch {
@@ -197,12 +212,14 @@ export class OpfsCasBackend implements CasStorageBackend {
   async writeLedger(ledger: PersistedCasLedger): Promise<void> {
     const dir = await this.getDir(true);
     if (!dir) return;
-    const fh = await dir.getFileHandle(CAS_LEDGER_FILE, { create: true });
-    const writable = await fh.createWritable();
+    const fh = await raceWithStorageTimeout(dir.getFileHandle(CAS_LEDGER_FILE, { create: true }), 2_000);
+    if (!fh) return;
+    const writable = await raceWithStorageTimeout(fh.createWritable(), 2_000);
+    if (!writable) return;
     try {
-      await writable.write(JSON.stringify(ledger));
+      await raceWithStorageTimeout(writable.write(JSON.stringify(ledger)), 3_000);
     } finally {
-      await writable.close();
+      await raceWithStorageTimeout(writable.close(), 2_000).catch(() => {});
     }
   }
 }

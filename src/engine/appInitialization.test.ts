@@ -172,3 +172,39 @@ test('Offline-only mode becomes usable as soon as workspace stores and local boo
   const statusLine = formatInitStatusLine('Preparing on-demand model cache', 'downloading', 45);
   assert.equal(statusLine, 'Connecting capabilities to your browser…');
 });
+
+test('storageDegraded unlocks app initialization with bootstrap runtime even while streamingConsent stays accepted', () => {
+  assert.equal(
+    isVerdantUsableForConsent({
+      streamingConsent: 'accepted',
+      engineStatus: 'ready',
+      modelId: 'stories260k-f32',
+      storesHydrated: true,
+      storageDegraded: false,
+    }),
+    false,
+  );
+  assert.equal(
+    isVerdantUsableForConsent({
+      streamingConsent: 'accepted',
+      engineStatus: 'ready',
+      modelId: 'stories260k-f32',
+      storesHydrated: true,
+      storageDegraded: true,
+    }),
+    true,
+  );
+  const view = deriveAppInitializationState({
+    streamingConsent: 'accepted',
+    engineStatus: 'ready',
+    progressPercent: 100,
+    initStatusDetail: 'Ready (local mode — browser storage busy)',
+    modelId: 'stories260k-f32',
+    errorMessage: null,
+    storesHydrated: true,
+    storageDegraded: true,
+    sessionUnlocked: false,
+  });
+  assert.equal(view.visible, false);
+  assert.equal(view.phase, 'ready');
+});

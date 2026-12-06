@@ -28,6 +28,7 @@ import {
   type VerdantWasmArena,
 } from './verdantWasmSimd';
 import { getSharedOpfsCasStore } from './vramCasStore';
+import { raceWithStorageTimeout } from './vramBackingStore';
 
 export interface ImageGgufBacking {
   readonly byteLength: number;
@@ -361,19 +362,23 @@ export async function ensureClipBpeVocabularyCached(
       let dir: FileSystemDirectoryHandle | null = null;
       if (storage && typeof storage.getDirectory === 'function') {
         try {
-          const root = await storage.getDirectory();
-          dir = await root.getDirectoryHandle('verdant-vram-v1', { create: true });
-          const [vH, mH] = await Promise.all([
-            dir.getFileHandle('clip-bpe-vocab.json'),
-            dir.getFileHandle('clip-bpe-merges.txt'),
-          ]);
-          const [vText, mText] = await Promise.all([
-            (await vH.getFile()).text(),
-            (await mH.getFile()).text(),
-          ]);
-          if (vText.length > 1024 && mText.length > 1024) {
-            cachedClipBpeVocab = parseClipBpeFromJsonAndMerges(vText, mText, 'opfs-cache');
-            return cachedClipBpeVocab;
+          const root = await raceWithStorageTimeout(storage.getDirectory(), 2_000);
+          dir = root
+            ? ((await raceWithStorageTimeout(root.getDirectoryHandle('verdant-vram-v1', { create: true }), 2_000)) ?? null)
+            : null;
+          if (dir) {
+            const [vH, mH] = await Promise.all([
+              dir.getFileHandle('clip-bpe-vocab.json'),
+              dir.getFileHandle('clip-bpe-merges.txt'),
+            ]);
+            const [vText, mText] = await Promise.all([
+              (await vH.getFile()).text(),
+              (await mH.getFile()).text(),
+            ]);
+            if (vText.length > 1024 && mText.length > 1024) {
+              cachedClipBpeVocab = parseClipBpeFromJsonAndMerges(vText, mText, 'opfs-cache');
+              return cachedClipBpeVocab;
+            }
           }
         } catch {
           // Cache miss in OPFS

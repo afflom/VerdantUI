@@ -1474,16 +1474,18 @@ export function isOpfsSyncSupported(): boolean {
 let persistentStorageRequested = false;
 
 /** Requests browser persistent storage so cached multi-GB OPFS models are not evicted silently. */
-export async function requestPersistentOpfsStorage(): Promise<boolean> {
+export async function requestPersistentOpfsStorage(
+  timeoutMs = DEFAULT_STORAGE_API_TIMEOUT_MS,
+): Promise<boolean> {
   if (typeof navigator === 'undefined' || !navigator.storage) return false;
   try {
     if (typeof navigator.storage.persisted === 'function') {
-      const already = await navigator.storage.persisted();
+      const already = await raceWithStorageTimeout(navigator.storage.persisted(), timeoutMs);
       if (already) return true;
     }
     if (!persistentStorageRequested && typeof navigator.storage.persist === 'function') {
       persistentStorageRequested = true;
-      return await navigator.storage.persist();
+      return (await raceWithStorageTimeout(navigator.storage.persist(), timeoutMs)) ?? false;
     }
   } catch {
     // Ignore restricted context errors
@@ -1491,13 +1493,20 @@ export async function requestPersistentOpfsStorage(): Promise<boolean> {
   return false;
 }
 
-export async function getOpfsVramDirectory(create = true): Promise<FileSystemDirectoryHandle | null> {
+export async function getOpfsVramDirectory(
+  create = true,
+  timeoutMs = DEFAULT_STORAGE_API_TIMEOUT_MS,
+): Promise<FileSystemDirectoryHandle | null> {
   if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) {
     return null;
   }
   try {
-    const root = await navigator.storage.getDirectory();
-    return await root.getDirectoryHandle(OPFS_VRAM_DIR_NAME, { create });
+    const root = await raceWithStorageTimeout(navigator.storage.getDirectory(), timeoutMs);
+    if (!root) return null;
+    return (await raceWithStorageTimeout(
+      root.getDirectoryHandle(OPFS_VRAM_DIR_NAME, { create }),
+      timeoutMs,
+    )) ?? null;
   } catch {
     return null;
   }
@@ -1517,6 +1526,40 @@ export const OPFS_HANDOVER_CHANNEL_NAME = 'verdant-ui-opfs-v1';
 
 /** Default bounded retry backoff schedule (~2.07s total) for transient OPFS reload locks. */
 const DEFAULT_OPFS_LOCK_RETRY_DELAYS_MS: readonly number[] = [25, 50, 100, 150, 250, 400, 500, 600];
+
+/** Typed error surfaced when browser OPFS storage is wedged, timed out, or over quota. */
+export class OpfsStorageUnavailableError extends Error {
+  constructor(message = 'Browser local storage (OPFS) is unavailable or timed out.') {
+    super(message);
+    this.name = 'OpfsStorageUnavailableError';
+  }
+}
+
+export function isOpfsStorageUnavailableError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof OpfsStorageUnavailableError) return true;
+  if (isQuotaError(err)) return true;
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  return /OPFS.*(?:unavailable|timed out)|Browser local storage \(OPFS\)/i.test(msg);
+}
+
+async function withOpfsTimeout<T>(
+  promise: Promise<T>,
+  label: string,
+  signal?: AbortSignal,
+  timeoutMs = DEFAULT_STORAGE_API_TIMEOUT_MS,
+): Promise<T> {
+  try {
+    return await withTimeoutAndAbort(promise, timeoutMs, signal, `${label} timed out.`);
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (isQuotaError(err) || /timed out/i.test(msg)) {
+      throw new OpfsStorageUnavailableError(msg);
+    }
+    throw err;
+  }
+}
 
 /** Typed error surfaced when an OPFS file remains exclusively locked after handover & retries. */
 export class OpfsLockError extends Error {
@@ -1679,6 +1722,18 @@ export async function openSyncAccessHandleWithRetry(
       return await tryOpenOnce();
     } catch (err) {
       if (isAbortError(err)) throw err;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (isQuotaError(err) || /timed out/i.test(errMsg)) {
+        if (attempt >= 1) {
+          throw new OpfsStorageUnavailableError(errMsg);
+        }
+        lastErr = err;
+        requestOpfsHandleRelease(options?.modelId, options?.senderId);
+        if (attempt < delays.length) {
+          await sleepWithAbort(delays[attempt], options?.signal);
+        }
+        continue;
+      }
       if (!isOpfsLockError(err)) throw err;
       lastErr = err;
       // Nudge any older reloading worker or idle tab to close its OPFS SyncAccessHandle
@@ -1913,8 +1968,10 @@ async function writePartMeta(
   meta: PartialDownloadMeta,
 ): Promise<void> {
   try {
-    const h = (await dir.getFileHandle(metaName, { create: true })) as FileSystemFileHandle &
-      SyncAccessHandleCapableFile;
+    const h = (await withOpfsTimeout(
+      dir.getFileHandle(metaName, { create: true }),
+      'OPFS part metadata open',
+    )) as FileSystemFileHandle & SyncAccessHandleCapableFile;
     const encoded = new TextEncoder().encode(JSON.stringify(meta));
     if (typeof h.createSyncAccessHandle === 'function') {
       const sync = await openSyncAccessHandleWithRetry(h, {
@@ -2263,8 +2320,8 @@ async function readDemandIndexMeta(
   idxName: string,
 ): Promise<DemandSlabIndexMeta | null> {
   try {
-    const h = await dir.getFileHandle(idxName, { create: false });
-    const f = await h.getFile();
+    const h = await withOpfsTimeout(dir.getFileHandle(idxName, { create: false }), 'OPFS demand index open');
+    const f = await withOpfsTimeout(h.getFile(), 'OPFS demand index read');
     const parsed = JSON.parse(await f.text()) as Partial<DemandSlabIndexMeta>;
     if (
       parsed.version === 1 &&
@@ -2277,7 +2334,8 @@ async function readDemandIndexMeta(
       return parsed as DemandSlabIndexMeta;
     }
     return null;
-  } catch {
+  } catch (err) {
+    if (isOpfsStorageUnavailableError(err)) throw err;
     return null;
   }
 }
@@ -2289,18 +2347,23 @@ function writeDemandIndexSync(handle: SyncAccessHandleLike, meta: DemandSlabInde
   handle.flush();
 }
 
-async function hasOpfsEntry(dir: FileSystemDirectoryHandle, name: string): Promise<boolean> {
+async function hasOpfsEntry(
+  dir: FileSystemDirectoryHandle,
+  name: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
   try {
-    await dir.getFileHandle(name, { create: false });
+    await withOpfsTimeout(dir.getFileHandle(name, { create: false }), `OPFS check for "${name}"`, signal);
     return true;
-  } catch {
+  } catch (err) {
+    if (isAbortError(err) || isOpfsStorageUnavailableError(err)) throw err;
     return false;
   }
 }
 
 const DEFAULT_STORAGE_API_TIMEOUT_MS = 2_000;
 
-function raceWithStorageTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+export function raceWithStorageTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
   const safeMs = Math.max(1, timeoutMs);
   let timer: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<undefined>((resolve) => {
@@ -2444,9 +2507,13 @@ export async function openOpfsModelBacking(
   }
   let fileHandle: FileSystemFileHandle & SyncAccessHandleCapableFile;
   try {
-    fileHandle = (await dir.getFileHandle(fileName, { create: false })) as FileSystemFileHandle &
-      SyncAccessHandleCapableFile;
-  } catch {
+    fileHandle = (await withOpfsTimeout(
+      dir.getFileHandle(fileName, { create: false }),
+      `OPFS model handle open for "${modelId}"`,
+      options?.signal,
+    )) as FileSystemFileHandle & SyncAccessHandleCapableFile;
+  } catch (err) {
+    if (isAbortError(err) || isOpfsStorageUnavailableError(err)) throw err;
     return null;
   }
 
@@ -2467,7 +2534,7 @@ export async function openOpfsModelBacking(
     }
     return new OpfsSyncBackingStore(resolvedId, syncHandle, size);
   } catch (err) {
-    if (isAbortError(err)) throw err;
+    if (isAbortError(err) || isOpfsStorageUnavailableError(err)) throw err;
     if (isOpfsLockError(err)) {
       // Fallback for older browsers without read-only SyncAccessHandle when another tab holds an exclusive lock:
       // committed .gguf files are immutable, so FileReaderSync over getFile() reads lock-free with 0 re-download!
@@ -2538,13 +2605,18 @@ export async function openOpfsDemandModelBacking(
   let cacheHandle: FileSystemFileHandle & SyncAccessHandleCapableFile;
   let idxHandle: FileSystemFileHandle & SyncAccessHandleCapableFile;
   try {
-    cacheHandle = (await dir.getFileHandle(cacheName, {
-      create: false,
-    })) as FileSystemFileHandle & SyncAccessHandleCapableFile;
-    idxHandle = (await dir.getFileHandle(idxName, {
-      create: true,
-    })) as FileSystemFileHandle & SyncAccessHandleCapableFile;
-  } catch {
+    cacheHandle = (await withOpfsTimeout(
+      dir.getFileHandle(cacheName, { create: false }),
+      `OPFS demand cache handle open for "${modelId}"`,
+      options?.signal,
+    )) as FileSystemFileHandle & SyncAccessHandleCapableFile;
+    idxHandle = (await withOpfsTimeout(
+      dir.getFileHandle(idxName, { create: true }),
+      `OPFS demand index handle open for "${modelId}"`,
+      options?.signal,
+    )) as FileSystemFileHandle & SyncAccessHandleCapableFile;
+  } catch (err) {
+    if (isAbortError(err) || isOpfsStorageUnavailableError(err)) throw err;
     return null;
   }
 
@@ -2614,7 +2686,7 @@ export async function openOpfsDemandModelBacking(
         // Ignore duplicate close
       }
     }
-    if (isAbortError(err)) throw err;
+    if (isAbortError(err) || isOpfsStorageUnavailableError(err)) throw err;
     if (isOpfsLockError(err)) {
       throw err instanceof OpfsLockError
         ? err
@@ -2745,79 +2817,110 @@ export async function streamUrlToVramBacking(
     // 2. OPFS resumable streaming path with automatic LRU reclamation and seamless demand-cache tiering
     if (useOpfs) {
       const dir = options?.opfsDirectoryOverride ?? (await getOpfsVramDirectory(true));
-      if (dir) {
-        const base = sanitizeOpfsBaseName(modelId);
-        const fileName = sanitizeOpfsModelFileName(modelId);
-        const tmpName = `${fileName}.part`;
-        const metaName = `${fileName}.part.meta`;
-        const incompleteMarkerName = `${fileName}.incomplete`;
-
-        // In real browser OPFS (`!options?.opfsDirectoryOverride`), prefer zero-copy direct-write
-        // into `<id>.gguf` guarded by `<id>.gguf.incomplete` (unless a legacy non-empty `.part`
-        // file already exists on disk). This avoids Chromium's multi-GB `FileSystemFileHandle.move()`
-        // lock/copy stalls at commit time while keeping 100% crash-safe resumability.
-        const hasLegacyPart =
-          !options?.opfsDirectoryOverride && (await hasOpfsEntry(dir, tmpName));
-        let legacyPartSize = 0;
-        if (hasLegacyPart) {
-          try {
-            const lh = await dir.getFileHandle(tmpName, { create: false });
-            legacyPartSize = (await lh.getFile()).size;
-          } catch {
-            legacyPartSize = 0;
-          }
+      if (!dir) {
+        if (options?.preferDemandStreaming) {
+          throw new OpfsStorageUnavailableError(
+            'Browser local storage (OPFS) is currently unavailable or timed out.',
+          );
         }
-        const preferDirectWrite = !options?.opfsDirectoryOverride && legacyPartSize === 0;
+      } else {
+        try {
+          const base = sanitizeOpfsBaseName(modelId);
+          const fileName = sanitizeOpfsModelFileName(modelId);
+          const tmpName = `${fileName}.part`;
+          const metaName = `${fileName}.part.meta`;
+          const incompleteMarkerName = `${fileName}.incomplete`;
 
-        let supportsAtomicMove = false;
-        let activeFileName = fileName;
-        let activeHandle: FileSystemFileHandle & {
-          move?: (name: string) => Promise<void>;
-          createSyncAccessHandle: () => Promise<SyncAccessHandleLike>;
-        };
-
-        if (preferDirectWrite) {
+          // In real browser OPFS (`!options?.opfsDirectoryOverride`), prefer zero-copy direct-write
+          // into `<id>.gguf` guarded by `<id>.gguf.incomplete` (unless a legacy non-empty `.part`
+          // file already exists on disk). This avoids Chromium's multi-GB `FileSystemFileHandle.move()`
+          // lock/copy stalls at commit time while keeping 100% crash-safe resumability.
+          const hasLegacyPart =
+            !options?.opfsDirectoryOverride && (await hasOpfsEntry(dir, tmpName));
+          let legacyPartSize = 0;
           if (hasLegacyPart) {
-            await dir.removeEntry(tmpName).catch(() => {});
-          }
-          activeFileName = fileName;
-          activeHandle = (await dir.getFileHandle(fileName, {
-            create: true,
-          })) as FileSystemFileHandle & {
-            move?: (name: string) => Promise<void>;
-            createSyncAccessHandle: () => Promise<SyncAccessHandleLike>;
-          };
-          await dir.getFileHandle(incompleteMarkerName, { create: true });
-        } else {
-          const probeHandle = (await dir.getFileHandle(tmpName, {
-            create: true,
-          })) as FileSystemFileHandle & {
-            move?: (name: string) => Promise<void>;
-            createSyncAccessHandle: () => Promise<SyncAccessHandleLike>;
-          };
-          supportsAtomicMove = typeof probeHandle.move === 'function';
-          activeFileName = tmpName;
-          activeHandle = probeHandle;
-
-          if (!supportsAtomicMove) {
             try {
-              const pf = await probeHandle.getFile();
-              if (pf.size === 0) {
-                await dir.removeEntry(tmpName).catch(() => {});
-              }
-            } catch {
-              // Ignore
+              const lh = await withOpfsTimeout(
+                dir.getFileHandle(tmpName, { create: false }),
+                `OPFS partial file open for "${modelId}"`,
+                options?.signal,
+              );
+              legacyPartSize = (await withOpfsTimeout(lh.getFile(), 'OPFS partial file read', options?.signal)).size;
+            } catch (err) {
+              if (isAbortError(err) || isOpfsStorageUnavailableError(err)) throw err;
+              legacyPartSize = 0;
+            }
+          }
+          const preferDirectWrite = !options?.opfsDirectoryOverride && legacyPartSize === 0;
+
+          let supportsAtomicMove = false;
+          let activeFileName = fileName;
+          let activeHandle: FileSystemFileHandle & {
+            move?: (name: string) => Promise<void>;
+            createSyncAccessHandle: () => Promise<SyncAccessHandleLike>;
+          };
+
+          if (preferDirectWrite) {
+            if (hasLegacyPart) {
+              await dir.removeEntry(tmpName).catch(() => {});
             }
             activeFileName = fileName;
-            activeHandle = (await dir.getFileHandle(fileName, {
-              create: true,
-            })) as FileSystemFileHandle & {
+            activeHandle = (await withOpfsTimeout(
+              dir.getFileHandle(fileName, { create: true }),
+              `OPFS model create for "${modelId}"`,
+              options?.signal,
+            )) as FileSystemFileHandle & {
               move?: (name: string) => Promise<void>;
               createSyncAccessHandle: () => Promise<SyncAccessHandleLike>;
             };
-            await dir.getFileHandle(incompleteMarkerName, { create: true });
+            await withOpfsTimeout(
+              dir.getFileHandle(incompleteMarkerName, { create: true }),
+              `OPFS marker create for "${modelId}"`,
+              options?.signal,
+            );
+          } else {
+            const probeHandle = (await withOpfsTimeout(
+              dir.getFileHandle(tmpName, { create: true }),
+              `OPFS part file create for "${modelId}"`,
+              options?.signal,
+            )) as FileSystemFileHandle & {
+              move?: (name: string) => Promise<void>;
+              createSyncAccessHandle: () => Promise<SyncAccessHandleLike>;
+            };
+            supportsAtomicMove = typeof probeHandle.move === 'function';
+            activeFileName = tmpName;
+            activeHandle = probeHandle;
+
+            if (!supportsAtomicMove) {
+              try {
+                const pf = await withOpfsTimeout(
+                  probeHandle.getFile(),
+                  `OPFS part file inspect for "${modelId}"`,
+                  options?.signal,
+                );
+                if (pf.size === 0) {
+                  await dir.removeEntry(tmpName).catch(() => {});
+                }
+              } catch (err) {
+                if (isAbortError(err) || isOpfsStorageUnavailableError(err)) throw err;
+                // Ignore
+              }
+              activeFileName = fileName;
+              activeHandle = (await withOpfsTimeout(
+                dir.getFileHandle(fileName, { create: true }),
+                `OPFS model create for "${modelId}"`,
+                options?.signal,
+              )) as FileSystemFileHandle & {
+                move?: (name: string) => Promise<void>;
+                createSyncAccessHandle: () => Promise<SyncAccessHandleLike>;
+              };
+              await withOpfsTimeout(
+                dir.getFileHandle(incompleteMarkerName, { create: true }),
+                `OPFS marker create for "${modelId}"`,
+                options?.signal,
+              );
+            }
           }
-        }
 
         const existingMeta = await readPartMeta(dir, metaName);
         const syncHandle = await openSyncAccessHandleWithRetry(activeHandle, {
@@ -2894,12 +2997,16 @@ export async function streamUrlToVramBacking(
 
           const cacheName = `${base}.vram.cache`;
           const idxName = `${base}.vram.idx`;
-          const cacheFileHandle = (await dir.getFileHandle(cacheName, {
-            create: true,
-          })) as FileSystemFileHandle & SyncAccessHandleCapableFile;
-          const idxFileHandle = (await dir.getFileHandle(idxName, {
-            create: true,
-          })) as FileSystemFileHandle & SyncAccessHandleCapableFile;
+          const cacheFileHandle = (await withOpfsTimeout(
+            dir.getFileHandle(cacheName, { create: true }),
+            `OPFS demand cache create for "${modelId}"`,
+            options?.signal,
+          )) as FileSystemFileHandle & SyncAccessHandleCapableFile;
+          const idxFileHandle = (await withOpfsTimeout(
+            dir.getFileHandle(idxName, { create: true }),
+            `OPFS demand index create for "${modelId}"`,
+            options?.signal,
+          )) as FileSystemFileHandle & SyncAccessHandleCapableFile;
           const cacheSync = await openSyncAccessHandleWithRetry(cacheFileHandle, {
             mode: 'readwrite',
             modelId,
@@ -3509,8 +3616,21 @@ export async function streamUrlToVramBacking(
             stage: 'cached',
           });
           return committedBacking;
+          } catch (err) {
+            closeHandleSafe();
+            throw err;
+          }
         } catch (err) {
-          closeHandleSafe();
+          if (
+            options?.preferDemandStreaming &&
+            (isOpfsStorageUnavailableError(err) || isQuotaError(err) || /timed out/i.test(err instanceof Error ? err.message : String(err)))
+          ) {
+            throw err instanceof OpfsStorageUnavailableError
+              ? err
+              : new OpfsStorageUnavailableError(
+                  err instanceof Error ? err.message : 'Browser local storage (OPFS) is unavailable or timed out.',
+                );
+          }
           throw err;
         }
       }
@@ -3986,11 +4106,15 @@ export async function deleteOpfsModel(
 }
 
 /** Deletes all persisted, demand-cached, and partial OPFS GGUF files in `vram-gguf-v1`. */
-export async function clearAllOpfsModels(): Promise<void> {
+export async function clearAllOpfsModels(timeoutMs = DEFAULT_STORAGE_API_TIMEOUT_MS): Promise<void> {
   if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return;
   try {
-    const root = await navigator.storage.getDirectory();
-    await root.removeEntry(OPFS_VRAM_DIR_NAME, { recursive: true });
+    const root = await raceWithStorageTimeout(navigator.storage.getDirectory(), timeoutMs);
+    if (!root) return;
+    await raceWithStorageTimeout(
+      root.removeEntry(OPFS_VRAM_DIR_NAME, { recursive: true }),
+      timeoutMs,
+    );
   } catch {
     // Ignore if directory does not exist
   }

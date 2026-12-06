@@ -150,6 +150,7 @@ export interface EngineState {
   readonly weightResidencyPolicy: WeightResidencyPolicy;
   readonly streamingConsent: StreamingConsentState;
   readonly modelStreamEnabled: boolean;
+  readonly storageDegraded: boolean;
   readonly lastRouteCertificate: CognitiveRouteCertificate | null;
   readonly observerSnapshot: CognitiveObserverSnapshot | null;
   readonly importedHarness: ImportedHarnessSpec | null;
@@ -200,6 +201,7 @@ const INITIAL_TELEMETRY: VTensorTelemetrySnapshot = {
 export interface HeaderEngineSummary {
   readonly streamingConsent: StreamingConsentState;
   readonly modelStreamEnabled: boolean;
+  readonly storageDegraded: boolean;
   readonly status: EngineStatus;
   readonly progressPercent: number;
   readonly initStatusDetail: string;
@@ -434,6 +436,7 @@ export class LlamaVTensorWorkerClient {
       weightResidencyPolicy: saved.weightResidencyPolicy,
       streamingConsent: savedConsent,
       modelStreamEnabled: savedStreamEnabled,
+      storageDegraded: false,
       lastRouteCertificate: null,
       observerSnapshot: null,
       importedHarness: savedHarness,
@@ -449,6 +452,7 @@ export class LlamaVTensorWorkerClient {
     this.headerSummary = {
       streamingConsent: savedConsent,
       modelStreamEnabled: savedStreamEnabled,
+      storageDegraded: false,
       status: 'idle',
       progressPercent: 0,
       initStatusDetail: '',
@@ -738,7 +742,32 @@ export class LlamaVTensorWorkerClient {
     }
     const storage = await this.refreshOpfsStorage().catch(() => INITIAL_OPFS_STORAGE);
     if (this.state.streamingConsent === 'accepted') {
-      return this.warmUnifiedModelOnConsent(storage);
+      try {
+        return await this.warmUnifiedModelOnConsent(storage);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/OPFS.*(?:unavailable|timed out)|QuotaExceededError|Browser local storage/i.test(msg)) {
+          console.warn(
+            'VerdantUI browser storage unavailable/timed out; falling back to local bootstrap runtime without altering streaming consent:',
+            msg,
+          );
+          const fallbackSummary = await this.loadCatalogModel(INTERNAL_BOOTSTRAP_MODEL);
+          this.patchState({
+            storageDegraded: true,
+            errorMessage: null,
+            progressPercent: 100,
+            statusDetail: 'Ready (local mode — browser storage busy)',
+            backgroundPrewarm: {
+              ...INITIAL_BACKGROUND_PREWARM,
+              phase: 'ready',
+              percent: 100,
+              contextWarmed: true,
+            },
+          });
+          return fallbackSummary;
+        }
+        throw err;
+      }
     }
     return this.loadCatalogModel(INTERNAL_BOOTSTRAP_MODEL);
   }
@@ -972,12 +1001,23 @@ export class LlamaVTensorWorkerClient {
     });
   }
 
-  async refreshOpfsStorage(): Promise<OpfsQuotaSnapshot> {
+  async refreshOpfsStorage(timeoutMs = 5_000): Promise<OpfsQuotaSnapshot> {
     const requestId = this.nextRequestId('opfs');
     return new Promise<OpfsQuotaSnapshot>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.pending.has(requestId)) return;
+        this.pending.delete(requestId);
+        resolve(INITIAL_OPFS_STORAGE);
+      }, Math.max(1, timeoutMs));
       this.pending.set(requestId, {
-        resolve: resolve as (v: unknown) => void,
-        reject,
+        resolve: (v: unknown) => {
+          clearTimeout(timer);
+          resolve(v as OpfsQuotaSnapshot);
+        },
+        reject: (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
       this.worker.postMessage({ type: 'inspect_opfs', requestId } satisfies WorkerRequest);
     });
@@ -1045,6 +1085,7 @@ export class LlamaVTensorWorkerClient {
     if (
       prevH.streamingConsent !== this.state.streamingConsent ||
       prevH.modelStreamEnabled !== this.state.modelStreamEnabled ||
+      prevH.storageDegraded !== this.state.storageDegraded ||
       prevH.status !== this.state.status ||
       prevH.progressPercent !== this.state.progressPercent ||
       prevH.initStatusDetail !== nextInitStatusDetail ||
@@ -1063,6 +1104,7 @@ export class LlamaVTensorWorkerClient {
       this.headerSummary = {
         streamingConsent: this.state.streamingConsent,
         modelStreamEnabled: this.state.modelStreamEnabled,
+        storageDegraded: this.state.storageDegraded,
         status: this.state.status,
         progressPercent: this.state.progressPercent,
         initStatusDetail: nextInitStatusDetail,

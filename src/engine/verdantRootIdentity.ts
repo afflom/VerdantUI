@@ -114,6 +114,8 @@ function createMemoryCustody(): RootCustodyStore {
 
 let cachedCustodyStore: RootCustodyStore | null = null;
 
+export const DEFAULT_CUSTODY_IDB_TIMEOUT_MS = 3_000;
+
 const NON_FATAL_CUSTODY_STORAGE_ERROR_NAMES = new Set([
   'QuotaExceededError',
   'AbortError',
@@ -123,7 +125,7 @@ const NON_FATAL_CUSTODY_STORAGE_ERROR_NAMES = new Set([
 ]);
 
 const NON_FATAL_CUSTODY_STORAGE_MESSAGE_RE =
-  /QuotaExceededError|IndexedDB (?:put|delete|open) (?:aborted|failed|blocked)/i;
+  /QuotaExceededError|IndexedDB (?:get|put|delete|open) (?:aborted|failed|blocked|timed out)/i;
 
 /**
  * Returns true when an error from IndexedDB custody is a recoverable browser storage error
@@ -150,15 +152,26 @@ export function isNonFatalCustodyStorageError(err: unknown): boolean {
   return NON_FATAL_CUSTODY_STORAGE_MESSAGE_RE.test(message);
 }
 
-export function openRootIdentityCustody(): RootCustodyStore {
-  if (cachedCustodyStore) return cachedCustodyStore;
+export function openRootIdentityCustody(
+  timeoutMs = DEFAULT_CUSTODY_IDB_TIMEOUT_MS,
+): RootCustodyStore {
+  const useCache = timeoutMs === DEFAULT_CUSTODY_IDB_TIMEOUT_MS;
+  if (useCache && cachedCustodyStore) return cachedCustodyStore;
   if (typeof indexedDB === 'undefined') {
-    cachedCustodyStore = createMemoryCustody();
-    return cachedCustodyStore;
+    const mem = createMemoryCustody();
+    if (useCache) cachedCustodyStore = mem;
+    return mem;
   }
 
+  const safeTimeoutMs = Math.max(1, timeoutMs);
   const openDb = (): Promise<IDBDatabase> =>
     new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('IndexedDB open timed out'));
+      }, safeTimeoutMs);
       const req = indexedDB.open(IDB_NAME, IDB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
@@ -166,20 +179,44 @@ export function openRootIdentityCustody(): RootCustodyStore {
           db.createObjectStore(IDB_STORE);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
-      req.onblocked = () => reject(new Error('IndexedDB open blocked'));
+      req.onsuccess = () => {
+        if (settled) {
+          try {
+            req.result.close();
+          } catch {
+            // Ignore late open close
+          }
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve(req.result);
+      };
+      req.onerror = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(req.error ?? new Error('IndexedDB open failed'));
+      };
+      req.onblocked = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error('IndexedDB open blocked'));
+      };
     });
 
-  cachedCustodyStore = {
+  const store: RootCustodyStore = {
     async get(key) {
       const db = await openDb();
       return new Promise<RootIdentityRecord | null>((resolve, reject) => {
         let settled = false;
         let resultValue: RootIdentityRecord | null = null;
+        let timer: ReturnType<typeof setTimeout> | null = null;
         const finishResolve = () => {
           if (settled) return;
           settled = true;
+          if (timer !== null) clearTimeout(timer);
           try {
             db.close();
           } catch {
@@ -190,6 +227,7 @@ export function openRootIdentityCustody(): RootCustodyStore {
         const finishReject = (err: unknown) => {
           if (settled) return;
           settled = true;
+          if (timer !== null) clearTimeout(timer);
           try {
             db.close();
           } catch {
@@ -198,6 +236,14 @@ export function openRootIdentityCustody(): RootCustodyStore {
           reject(err);
         };
         const tx = db.transaction(IDB_STORE, 'readonly');
+        timer = setTimeout(() => {
+          try {
+            tx.abort();
+          } catch {
+            // Ignore abort error
+          }
+          finishReject(new Error('IndexedDB get timed out'));
+        }, safeTimeoutMs);
         const req = tx.objectStore(IDB_STORE).get(key);
         req.onsuccess = () => {
           resultValue = (req.result as RootIdentityRecord | undefined) ?? null;
@@ -212,9 +258,11 @@ export function openRootIdentityCustody(): RootCustodyStore {
       const db = await openDb();
       return new Promise<void>((resolve, reject) => {
         let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
         const finishResolve = () => {
           if (settled) return;
           settled = true;
+          if (timer !== null) clearTimeout(timer);
           try {
             db.close();
           } catch {
@@ -225,6 +273,7 @@ export function openRootIdentityCustody(): RootCustodyStore {
         const finishReject = (err: unknown) => {
           if (settled) return;
           settled = true;
+          if (timer !== null) clearTimeout(timer);
           try {
             db.close();
           } catch {
@@ -233,6 +282,14 @@ export function openRootIdentityCustody(): RootCustodyStore {
           reject(err);
         };
         const tx = db.transaction(IDB_STORE, 'readwrite');
+        timer = setTimeout(() => {
+          try {
+            tx.abort();
+          } catch {
+            // Ignore abort error
+          }
+          finishReject(new Error('IndexedDB put timed out'));
+        }, safeTimeoutMs);
         const req = tx.objectStore(IDB_STORE).put(value, key);
         req.onerror = () => finishReject(req.error ?? new Error('IndexedDB put failed'));
         tx.oncomplete = finishResolve;
@@ -244,9 +301,11 @@ export function openRootIdentityCustody(): RootCustodyStore {
       const db = await openDb();
       return new Promise<void>((resolve, reject) => {
         let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
         const finishResolve = () => {
           if (settled) return;
           settled = true;
+          if (timer !== null) clearTimeout(timer);
           try {
             db.close();
           } catch {
@@ -257,6 +316,7 @@ export function openRootIdentityCustody(): RootCustodyStore {
         const finishReject = (err: unknown) => {
           if (settled) return;
           settled = true;
+          if (timer !== null) clearTimeout(timer);
           try {
             db.close();
           } catch {
@@ -265,6 +325,14 @@ export function openRootIdentityCustody(): RootCustodyStore {
           reject(err);
         };
         const tx = db.transaction(IDB_STORE, 'readwrite');
+        timer = setTimeout(() => {
+          try {
+            tx.abort();
+          } catch {
+            // Ignore abort error
+          }
+          finishReject(new Error('IndexedDB delete timed out'));
+        }, safeTimeoutMs);
         const req = tx.objectStore(IDB_STORE).delete(key);
         req.onerror = () => finishReject(req.error ?? new Error('IndexedDB delete failed'));
         tx.oncomplete = finishResolve;
@@ -273,7 +341,8 @@ export function openRootIdentityCustody(): RootCustodyStore {
       });
     },
   };
-  return cachedCustodyStore;
+  if (useCache) cachedCustodyStore = store;
+  return store;
 }
 
 function getDefaultLegacyStorage(): LegacyStorageLike {
@@ -481,8 +550,25 @@ export async function bootBrowserRootIdentity(
   const run = async (): Promise<BootedRootIdentity> => {
     const custody = opts.custody ?? openRootIdentityCustody();
     const legacy = opts.legacy ?? getDefaultLegacyStorage();
-    const storage =
+    const rawStorage =
       opts.storage ?? (typeof navigator !== 'undefined' ? navigator.storage : undefined);
+    const storage = rawStorage
+      ? {
+          persist: () =>
+            new Promise<boolean>((resolve) => {
+              const timer = setTimeout(() => resolve(false), 2_000);
+              Promise.resolve(rawStorage.persist())
+                .then((res) => {
+                  clearTimeout(timer);
+                  resolve(Boolean(res));
+                })
+                .catch(() => {
+                  clearTimeout(timer);
+                  resolve(false);
+                });
+            }),
+        }
+      : undefined;
 
     // Peek legacy mailbox metadata BEFORE bootIdentity migrates & deletes legacy localStorage keys
     const legacyMailboxRaw = parseJsonSafe(legacy.getItem(LEGACY.mailbox)) as {

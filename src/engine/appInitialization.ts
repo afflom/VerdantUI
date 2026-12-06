@@ -37,6 +37,8 @@ export interface AppInitializationInput {
   readonly prewarmEtaSeconds?: number | null;
   readonly prewarmError?: string | null;
   readonly contextWarmed?: boolean;
+  /** True when wedged browser storage timed out/failed and VerdantUI fell back cleanly to local mode. */
+  readonly storageDegraded?: boolean;
   /** True once the user has already reached a usable session in the current mode. */
   readonly sessionUnlocked: boolean;
 }
@@ -113,9 +115,17 @@ export function isVerdantUsableForConsent(params: {
   readonly storesHydrated: boolean;
   readonly contextWarmed?: boolean;
   readonly prewarmPhase?: 'idle' | 'streaming' | 'warming-context' | 'ready' | 'error';
+  readonly storageDegraded?: boolean;
 }): boolean {
   if (!params.storesHydrated) return false;
   if (params.streamingConsent === 'pending') {
+    return true;
+  }
+  if (
+    params.storageDegraded &&
+    params.modelId !== null &&
+    (params.engineStatus === 'ready' || params.engineStatus === 'generating')
+  ) {
     return true;
   }
   if (params.streamingConsent === 'paused') {
@@ -153,6 +163,7 @@ export function deriveAppInitializationState(
     prewarmEtaSeconds = null,
     prewarmError = null,
     contextWarmed = false,
+    storageDegraded = false,
     sessionUnlocked,
   } = input;
 
@@ -180,6 +191,7 @@ export function deriveAppInitializationState(
     storesHydrated,
     contextWarmed,
     prewarmPhase,
+    storageDegraded,
   });
 
   if (sessionUnlocked || usable) {

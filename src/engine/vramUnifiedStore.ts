@@ -18,6 +18,7 @@
 import {
   OPFS_VRAM_DIR_NAME,
   openSyncAccessHandleWithRetry,
+  raceWithStorageTimeout,
   sanitizeOpfsModelFileName,
   type SyncAccessHandleCapableFile,
 } from './vramBackingStore';
@@ -247,8 +248,9 @@ function sanitizeUnifiedKvFileName(modelId: string): string {
 async function getOpfsDir(create: boolean): Promise<FileSystemDirectoryHandle | null> {
   if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return null;
   try {
-    const root = await navigator.storage.getDirectory();
-    return await root.getDirectoryHandle(OPFS_VRAM_DIR_NAME, { create });
+    const root = await raceWithStorageTimeout(navigator.storage.getDirectory(), 2_000);
+    if (!root) return null;
+    return (await raceWithStorageTimeout(root.getDirectoryHandle(OPFS_VRAM_DIR_NAME, { create }), 2_000)) ?? null;
   } catch {
     return null;
   }

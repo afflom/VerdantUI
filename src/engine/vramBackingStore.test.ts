@@ -10,16 +10,20 @@ import {
   OPFS_DEMAND_SLAB_BYTES,
   OpfsDemandVramBackingStore,
   OpfsLockError,
+  OpfsStorageUnavailableError,
   OpfsSyncBackingStore,
   coalesceTensorExtents,
   deleteOpfsModel,
+  getOpfsVramDirectory,
   inspectOpfsVramStorage,
   isOpfsLockError,
+  isOpfsStorageUnavailableError,
   openOpfsDemandModelBacking,
   openOpfsModelBacking,
   openSyncAccessHandleWithRetry,
   parseContentRangeHeader,
   readHotMetadataBundleFromOpfs,
+  requestPersistentOpfsStorage,
   sanitizeOpfsModelFileName,
   streamUrlToVramBacking,
   validateGgufMagicHeader,
@@ -1479,6 +1483,97 @@ test('inspectOpfsVramStorage settles promptly when navigator.storage.estimate/pe
       Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
     } else {
       delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  }
+});
+
+test('getOpfsVramDirectory and requestPersistentOpfsStorage settle promptly on hanging navigator.storage calls', async () => {
+  const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      storage: {
+        getDirectory: () => new Promise<FileSystemDirectoryHandle>(() => {}),
+        persisted: () => new Promise<boolean>(() => {}),
+        persist: () => new Promise<boolean>(() => {}),
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+
+  try {
+    const started = Date.now();
+    const [dir, persisted] = await Promise.all([
+      getOpfsVramDirectory(true, 40),
+      requestPersistentOpfsStorage(40),
+    ]);
+    const elapsedMs = Date.now() - started;
+    assert.ok(elapsedMs < 500, `Expected OPFS helpers to settle within 500ms, took ${elapsedMs}ms`);
+    assert.equal(dir, null);
+    assert.equal(persisted, false);
+  } finally {
+    if (origNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
+    } else {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  }
+});
+
+test('streamUrlToVramBacking with preferDemandStreaming fails fast with OpfsStorageUnavailableError instead of full RAM fallback when OPFS create hangs', async () => {
+  const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const origFileSyncDesc = Object.getOwnPropertyDescriptor(globalThis, 'FileSystemFileHandle');
+  Object.defineProperty(globalThis, 'FileSystemFileHandle', {
+    value: { prototype: { createSyncAccessHandle: () => {} } },
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      storage: {
+        getDirectory: async () => ({
+          getDirectoryHandle: () => new Promise<FileSystemDirectoryHandle>(() => {}),
+        }),
+        estimate: async () => ({ usage: 0, quota: 10_000_000_000 }),
+        persisted: async () => true,
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+
+  let fetchCount = 0;
+  const hangingOpfsDir = {
+    async getFileHandle() {
+      return await new Promise<never>(() => {});
+    },
+    async removeEntry() {},
+  } as unknown as FileSystemDirectoryHandle;
+
+  try {
+    await assert.rejects(
+      () =>
+        streamUrlToVramBacking('test-demand-hang', 'https://example.com/model.gguf', {
+          preferDemandStreaming: true,
+          opfsDirectoryOverride: hangingOpfsDir,
+          fetchFn: async () => {
+            fetchCount += 1;
+            return new Response(new Uint8Array(64), { status: 200 });
+          },
+        }),
+      (err: unknown) => err instanceof OpfsStorageUnavailableError && isOpfsStorageUnavailableError(err),
+    );
+    assert.equal(fetchCount, 0, 'Must fail fast before falling back to full-model HTTP download');
+  } finally {
+    if (origNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
+    } else {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    }
+    if (origFileSyncDesc) {
+      Object.defineProperty(globalThis, 'FileSystemFileHandle', origFileSyncDesc);
+    } else {
+      delete (globalThis as { FileSystemFileHandle?: unknown }).FileSystemFileHandle;
     }
   }
 });

@@ -159,6 +159,7 @@ const SubscribedAppInitializingOverlay: FC<{
     storesHydrated,
     contextWarmed: summary.contextWarmed,
     prewarmPhase: summary.backgroundPrewarmPhase,
+    storageDegraded: summary.storageDegraded,
   });
 
   useEffect(() => {
@@ -192,6 +193,7 @@ const SubscribedAppInitializingOverlay: FC<{
         prewarmEtaSeconds: summary.backgroundPrewarmEtaSec,
         prewarmError: summary.backgroundPrewarmError,
         contextWarmed: summary.contextWarmed,
+        storageDegraded: summary.storageDegraded,
         sessionUnlocked,
       }),
     [
@@ -208,6 +210,7 @@ const SubscribedAppInitializingOverlay: FC<{
       summary.backgroundPrewarmEtaSec,
       summary.backgroundPrewarmError,
       summary.contextWarmed,
+      summary.storageDegraded,
       storesHydrated,
       sessionUnlocked,
     ],

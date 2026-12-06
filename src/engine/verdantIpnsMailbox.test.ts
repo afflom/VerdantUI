@@ -7,6 +7,7 @@ import {
   fetchPartRecord,
 } from './verdantIpnsMailbox';
 import {
+  isNonFatalCustodyStorageError,
   openRootIdentityCustody,
   resetRootIdentityCacheForTests,
   ROOT,
@@ -607,6 +608,151 @@ describe('IndexedDB tx.onabort QuotaExceededError resilience & unprepared reserv
         null,
         'failed preparation must release unprepared reservation stub instead of wedging subsequent sends',
       );
+    } finally {
+      resetRootIdentityCacheForTests();
+      if (origIndexedDbDesc) {
+        Object.defineProperty(globalThis, 'indexedDB', origIndexedDbDesc);
+      } else {
+        delete (globalThis as { indexedDB?: unknown }).indexedDB;
+      }
+    }
+  });
+
+  it('commits checkpoint and clears reservation before IndexedDB custody persist when custody.put times out', async () => {
+    assert.equal(isNonFatalCustodyStorageError(new Error('IndexedDB put timed out')), true);
+    const origIndexedDbDesc = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+    let hangWrites = false;
+    const calls: string[] = [];
+    const storeMap = new Map<string, unknown>();
+    const mockIndexedDb = {
+      open() {
+        const req: Record<string, unknown> = {};
+        const db = {
+          objectStoreNames: { contains: () => true },
+          createObjectStore() {},
+          close() {},
+          transaction(_name: string, mode: string) {
+            const tx: Record<string, unknown> = { error: null, oncomplete: null, onerror: null, onabort: null };
+            tx.abort = () => {
+              tx.error = new Error('IndexedDB put timed out');
+              queueMicrotask(() => (tx.onabort as (() => void) | null)?.());
+            };
+            tx.objectStore = () => ({
+              get(k: string) {
+                const r: Record<string, unknown> = {};
+                queueMicrotask(() => {
+                  r.result = storeMap.get(k);
+                  (r.onsuccess as (() => void) | null)?.();
+                  (tx.oncomplete as (() => void) | null)?.();
+                });
+                return r;
+              },
+              put(v: unknown, k: string) {
+                const r: Record<string, unknown> = {};
+                if (mode === 'readwrite' && hangWrites) {
+                  calls.push('custody:hang');
+                  return r; // Never fires oncomplete unless aborted or timed out
+                }
+                queueMicrotask(() => {
+                  storeMap.set(k, v);
+                  (tx.oncomplete as (() => void) | null)?.();
+                });
+                return r;
+              },
+              delete(k: string) {
+                const r: Record<string, unknown> = {};
+                queueMicrotask(() => {
+                  storeMap.delete(k);
+                  (tx.oncomplete as (() => void) | null)?.();
+                });
+                return r;
+              },
+            });
+            return tx;
+          },
+        };
+        req.result = db;
+        queueMicrotask(() => {
+          (req.onsuccess as (() => void) | null)?.();
+        });
+        return req;
+      },
+    };
+    Object.defineProperty(globalThis, 'indexedDB', {
+      value: mockIndexedDb,
+      configurable: true,
+      writable: true,
+    });
+    resetRootIdentityCacheForTests();
+
+    try {
+      // Also verify openRootIdentityCustody timeout directly
+      const shortCustody = openRootIdentityCustody(30);
+      await shortCustody.put('k-init', { ok: true } as never);
+      hangWrites = true;
+      await assert.rejects(
+        () => shortCustody.put('k-hang', { ok: true } as never),
+        /IndexedDB put timed out/,
+      );
+      hangWrites = false;
+      calls.length = 0;
+
+      const sender = await createPrismIdentity({ slug: 'afflom-timeout', carrier: 'browser' });
+      const headStore = new Map<string, Uint8Array>();
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = new URL(String(input));
+        const name = decodeURIComponent(url.pathname.split('/').pop() ?? '');
+        if (init?.method === 'PUT') {
+          headStore.set(name, new Uint8Array(init.body as ArrayBuffer));
+          return new Response(null, { status: 200 });
+        }
+        const held = headStore.get(name);
+        return held
+          ? new Response(Buffer.from(held), { status: 200 })
+          : new Response('not found', { status: 404 });
+      };
+      const resStore = new MemoryMailboxReservationStore();
+      const origCommit = resStore.commitCheckpointAndRelease.bind(resStore);
+      resStore.commitCheckpointAndRelease = async (params) => {
+        calls.push(`commit:${params.sequence}`);
+        return origCommit(params);
+      };
+      const client = new VerdantIpnsMailboxClient({
+        routingUrl: 'https://delegated-ipfs.dev',
+        fetchImpl: mockFetch,
+        reservationStore: resStore,
+      });
+
+      const first = await client.publishWithMailboxReservation(sender, {
+        destinationKeyId: 'thr-timeout',
+        idempotencyKey: 'evt-timeout-1',
+        payload: { body: 'initial send' },
+      });
+      assert.equal(first.ok, true, first.error);
+      calls.length = 0;
+
+      // Simulate wedged Storage Service hanging IDB readwrite put; checkpoint must STILL commit BEFORE timeout
+      hangWrites = true;
+      (client as unknown as { persistState: () => Promise<void> }).persistState = async () => {
+        const st = await client.ensureMailboxState();
+        try {
+          await updateRootMailboxProgress({ keypair: st.keypair, sequence: st.sequence }, shortCustody);
+        } catch (err) {
+          if (!isNonFatalCustodyStorageError(err)) throw err;
+        }
+      };
+
+      const second = await client.publishWithMailboxReservation(sender, {
+        destinationKeyId: 'thr-timeout',
+        idempotencyKey: 'evt-timeout-2',
+        payload: { body: 'commits cp before custody put timeout' },
+      });
+      assert.equal(second.ok, true, second.error);
+      assert.equal(second.seq, 2);
+      const cp = await resStore.loadCheckpoint(first.ipnsName);
+      assert.equal(cp?.sequence, 2);
+      assert.equal(await resStore.loadReservation(first.ipnsName), null);
+      assert.deepEqual(calls, ['commit:2', 'custody:hang']);
     } finally {
       resetRootIdentityCacheForTests();
       if (origIndexedDbDesc) {

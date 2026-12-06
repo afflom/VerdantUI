@@ -1369,7 +1369,10 @@ export class VerdantIpnsMailboxClient {
   }
 
   /** Publishes a prepared IPNS bundle across eligible independent writers (`NS-2`/`NS-5`/`NS-6`). */
-  async publishPreparedBundle(bundle: PreparedIpnsEnvelopeBundle): Promise<{
+  async publishPreparedBundle(
+    bundle: PreparedIpnsEnvelopeBundle,
+    opts?: { readonly skipPersistState?: boolean },
+  ): Promise<{
     readonly ipnsName: string;
     readonly seq: number;
     readonly envelope: VerdantEnvelopeV2;
@@ -1430,7 +1433,9 @@ export class VerdantIpnsMailboxClient {
           lastEnvelopeId: bundle.envelope.id,
           lastEnvelopeDigest: bundle.envelope.digest,
         };
-        await this.persistState();
+        if (!opts?.skipPersistState) {
+          await this.persistState();
+        }
         return {
           ipnsName: bundle.ipnsName,
           seq: bundle.seq,
@@ -1751,7 +1756,10 @@ export class VerdantIpnsMailboxClient {
         });
 
         try {
-          const pubRes = await this.publishPreparedBundle(bundle);
+          // Persist localStorage checkpoint and clear reservation BEFORE IndexedDB custody
+          // persistence so a wedged browser storage process cannot strand a committed PUT in
+          // `state: 'publishing'`.
+          const pubRes = await this.publishPreparedBundle(bundle, { skipPersistState: true });
           await store.commitCheckpointAndRelease({
             mailboxId,
             reservationId: res.reservationId,
