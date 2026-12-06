@@ -60,6 +60,7 @@ export async function sealChatPayload(params: {
   readonly threadId: string;
   readonly senderPrismId: string;
   readonly innerPayload: Readonly<Record<string, unknown>>;
+  readonly innerPayloadForRecipient?: (prismId: string) => Readonly<Record<string, unknown>>;
   readonly recipientHpkeKeys: Readonly<Record<string, string>>;
   readonly at?: string;
 }): Promise<SealedChatEnvelopePayload> {
@@ -69,11 +70,16 @@ export async function sealChatPayload(params: {
   if (entries.length === 0) {
     throw new Error('refused ERR_NO_RECIPIENT_KEYS: at least one recipient HPKE public key is required');
   }
-  const plaintext = te.encode(JSON.stringify(params.innerPayload));
+  const defaultPlaintext = params.innerPayloadForRecipient
+    ? null
+    : te.encode(JSON.stringify(params.innerPayload));
   const recipients: Record<string, SealedRecipientBox> = {};
   for (const [prismId, pkB64u] of entries) {
     const pkBytes = PushEngine.unb64u(pkB64u);
-    const { enc, ct } = await PushEngine.sealOffer(pkBytes, plaintext);
+    const recipientPlaintext = params.innerPayloadForRecipient
+      ? te.encode(JSON.stringify(params.innerPayloadForRecipient(prismId)))
+      : defaultPlaintext!;
+    const { enc, ct } = await PushEngine.sealOffer(pkBytes, recipientPlaintext);
     recipients[prismId] = {
       enc: PushEngine.b64u(enc),
       ct: PushEngine.b64u(ct),

@@ -268,6 +268,7 @@ export interface StitchOutboxEntry {
   readonly committedWriterUrl?: string;
   readonly envelopeId?: string;
   readonly envelopeDigest?: string;
+  readonly governanceRecipients?: readonly string[];
   readonly lastFailure?: TransportFailureDetail;
 }
 
@@ -350,6 +351,7 @@ interface HeldEntry {
   envelopeId?: string;
   envelopeDigest?: string;
   preparedBundle?: PreparedIpnsEnvelopeBundle;
+  governanceRecipients?: readonly string[];
   lastFailure?: TransportFailureDetail;
 }
 
@@ -1905,6 +1907,7 @@ export class VerdantStitchSyncClient {
       ...(h.committedWriterUrl ? { committedWriterUrl: h.committedWriterUrl } : {}),
       ...(h.envelopeId ? { envelopeId: h.envelopeId } : {}),
       ...(h.envelopeDigest ? { envelopeDigest: h.envelopeDigest } : {}),
+      ...(h.governanceRecipients?.length ? { governanceRecipients: [...h.governanceRecipients] } : {}),
       ...(h.lastFailure ? { lastFailure: h.lastFailure } : {}),
     };
   }
@@ -1960,6 +1963,7 @@ export class VerdantStitchSyncClient {
           ...(entry.committedWriterUrl ? { committedWriterUrl: entry.committedWriterUrl } : {}),
           ...(entry.envelopeId ? { envelopeId: entry.envelopeId } : {}),
           ...(entry.envelopeDigest ? { envelopeDigest: entry.envelopeDigest } : {}),
+          ...(entry.governanceRecipients?.length ? { governanceRecipients: [...entry.governanceRecipients] } : {}),
           ...(entry.lastFailure ? { lastFailure: entry.lastFailure } : {}),
         });
         restored += 1;
@@ -3162,14 +3166,15 @@ export class VerdantStitchSyncClient {
     payload: StitchRelayPayload,
     deliveryClass: 'ephemeral' | 'persistent' = 'persistent',
     retry?: HeldEntry,
+    governanceRecipients?: readonly string[],
   ): Promise<{ readonly ok: boolean; readonly error?: string }> {
     const push = this.pairedPush;
     const event = payload.event;
     if (retry || !push || event?.kind !== 'message' || push.route.threadId !== event.threadId) {
-      return this.publishDurably(cfg, id, payload, deliveryClass, retry);
+      return this.publishDurably(cfg, id, payload, deliveryClass, retry, undefined, governanceRecipients);
     }
     return sendAlongsidePairedChat(
-      (onSealed) => this.publishDurably(cfg, id, payload, deliveryClass, undefined, onSealed),
+      (onSealed) => this.publishDurably(cfg, id, payload, deliveryClass, undefined, onSealed, governanceRecipients),
       async (sealed) => {
         const route = push.route;
         if (this.pairedPush !== push || !pairedThread(this.threadsMap.get(event.threadId), route) ||
@@ -3188,6 +3193,7 @@ export class VerdantStitchSyncClient {
     deliveryClass: 'ephemeral' | 'persistent' = 'persistent',
     retry?: HeldEntry,
     onSealed?: (sealed: SealedChatEnvelopePayload) => void,
+    governanceRecipients?: readonly string[],
   ): Promise<{ readonly ok: boolean; readonly error?: string }> {
     const tasks: Array<Promise<{ ok: boolean; err?: string; detail?: TransportFailureDetail; seq?: number; writerUrl?: string; envelopeId?: string; envelopeDigest?: string }>> = [];
 
@@ -3272,6 +3278,7 @@ export class VerdantStitchSyncClient {
           sealedEnvelope: null,
           receipts: {},
           publicationState: 'pending',
+          ...(governanceRecipients?.length ? { governanceRecipients: [...governanceRecipients] } : {}),
         };
       }
 
@@ -3285,10 +3292,24 @@ export class VerdantStitchSyncClient {
         wirePayload = outboxEntry.sealedEnvelope;
         wirePayloadKind = 'mls-ciphertext';
       } else if (targetThread && Object.keys(recipientKeys).length > 0) {
+        const govRecipients =
+          payload.type === 'verdant/thread-updated/1' &&
+          payload.governanceEvents?.length &&
+          outboxEntry.governanceRecipients?.length
+            ? new Set(outboxEntry.governanceRecipients)
+            : null;
         const sealed = await sealChatPayload({
           threadId: targetThread.id,
           senderPrismId: id.prismId,
           innerPayload: payload as unknown as Record<string, unknown>,
+          ...(govRecipients
+            ? {
+                innerPayloadForRecipient: (pid: string) =>
+                  govRecipients.has(pid)
+                    ? (payload as unknown as Record<string, unknown>)
+                    : { type: payload.type, thread: payload.thread },
+              }
+            : {}),
           recipientHpkeKeys: recipientKeys,
         });
         const sealedWrapper = { type: ENCRYPTED_CHAT_SCHEMA, sealedChat: sealed } as const;
@@ -3468,6 +3489,9 @@ export class VerdantStitchSyncClient {
                 };
               } catch (e: unknown) {
                 const detail = e instanceof TransportFailureError ? e.detail : undefined;
+                if (!(e instanceof TransportFailureError)) {
+                  console.warn('[VerdantStitchSync] IPNS publish failed (non-transport):', e instanceof Error ? e.message : String(e));
+                }
                 if (outboxEntry && detail) {
                   outboxEntry.lastFailure = detail;
                   if (detail.indeterminateOutcome) {
@@ -4155,11 +4179,24 @@ export class VerdantStitchSyncClient {
           return { ok: false, error: 'The membership changed while preparing the governance admission. Retry from the current roster.' };
         }
       }
-      const pub = await this.publishToTransports(cfg, id, {
-        type: 'verdant/thread-updated/1',
-        thread,
-        ...(governanceEvents.length ? { governanceEvents } : {}),
-      });
+      const newlyAdmittedPrismIds =
+        governanceEvents.length && existing
+          ? thread.participants
+              .map((p) => p.prismId)
+              .filter((pid) => !existing.participants.some((ep) => ep.prismId === pid))
+          : undefined;
+      const pub = await this.publishToTransports(
+        cfg,
+        id,
+        {
+          type: 'verdant/thread-updated/1',
+          thread,
+          ...(governanceEvents.length ? { governanceEvents } : {}),
+        },
+        'persistent',
+        undefined,
+        newlyAdmittedPrismIds?.length ? newlyAdmittedPrismIds : undefined,
+      );
       if (!pub.ok) return { ok: false, error: pub.error ?? 'Thread update failed.' };
       const ingested = await this.ingestRelayMessage({ type: 'verdant/thread-updated/1', thread });
       if (!ingested.accepted) {

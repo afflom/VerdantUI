@@ -342,6 +342,126 @@ describe('VerdantStitchSyncClient live updates', () => {
     assert.equal(wire.length, 5);
   });
 
+  it('scopes governanceEvents to newly admitted members so large-room admissions fit IPNS head limits', async () => {
+    async function mkBrowser(slug: string) {
+      const identity = await createPrismIdentity({ slug, carrier: 'browser' });
+      const pair = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']) as CryptoKeyPair;
+      const hpke = await crypto.subtle.exportKey('jwk', pair.privateKey);
+      return { identity, hpke, pid: identity.prismId };
+    }
+    const members = await Promise.all(
+      Array.from({ length: 10 }, (_, i) => mkBrowser(`member-${i}`)),
+    );
+    const owner = members[0]!;
+    const root = members[1]!;
+    const existing9 = members.slice(0, 9);
+    const newcomer = members[9]!;
+
+    const client = new VerdantStitchSyncClient();
+    const state = client as unknown as {
+      identity: PrismInstanceIdentity;
+      bootedRoot: unknown;
+      ipnsMailbox: unknown;
+      eventsMap: Map<string, StitchThreadEvent[]>;
+      peerProfilesMap: Map<string, unknown>;
+    };
+    state.identity = owner.identity;
+    state.bootedRoot = { linked: [owner.pid], keys: { hpke: owner.hpke } };
+
+    const room: StitchThread = {
+      schema: 'verdant/universal-thread/1',
+      id: 'thr-large-gov-admission',
+      title: 'VerdantUI Space',
+      cardinality: 'multi-party',
+      mlsEpoch: 18,
+      participants: existing9.map((m) => ({ prismId: m.pid, kind: 'human' as const, label: m.pid })),
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    };
+    await client.ingestRelayMessage({ type: 'verdant/thread-created/1', thread: room });
+
+    for (const m of members.slice(1)) {
+      state.peerProfilesMap.set(m.pid, { hpkePublicKey: m.hpke.x });
+    }
+
+    // Populate 24 valid signed governance events (~22 KB raw JSON total, matching live room scale).
+    const govEvents: StitchThreadEvent[] = [];
+    for (let i = 0; i < 24; i += 1) {
+      const isBootstrap = i === 0;
+      const sec = String(i).padStart(2, '0');
+      const ev = await signTestEvent(root.identity, {
+        threadId: room.id,
+        kind: 'frame-update',
+        at: `2026-01-01T00:00:${sec}Z`,
+        body: isBootstrap
+          ? `Steward bootstrap governance declaration #${i} for ${room.id} (${'x'.repeat(240)})`
+          : `Steward threshold governance record #${i} for ${room.id} (${'y'.repeat(240)})`,
+        data: isBootstrap
+          ? { schema: STEWARD_BOOTSTRAP_SCHEMA, contexts: ['releases'] }
+          : { schema: STEWARD_THRESHOLD_SCHEMA, context: 'releases', threshold: 1, seq: i },
+      });
+      govEvents.push(ev);
+      assert.equal((await client.ingestRelayMessage({ type: 'verdant/thread-event/1', event: ev })).accepted, true);
+    }
+
+    const wire: VerdantEnvelopeV2[] = [];
+    state.ipnsMailbox = {
+      publishEnvelope: async (id: PrismInstanceIdentity, msg: Omit<Parameters<typeof createSignedEnvelopeV2>[1], 'deliveryClass'>) => {
+        const envelope = await createSignedEnvelopeV2(id, { ...msg, deliveryClass: 'persistent' });
+        wire.push(envelope);
+        return { envelope, seq: wire.length };
+      },
+    };
+
+    const admitted: StitchThread = {
+      ...room,
+      mlsEpoch: 19,
+      participants: [...room.participants, { prismId: newcomer.pid, kind: 'human' as const, label: newcomer.pid }],
+    };
+    const res = await client.updateThread(admitted);
+    assert.equal(res.ok, true);
+    assert.equal(wire.length, 1);
+
+    const relayPayload = wire[0]!.payload.relayPayload as StitchRelayPayload;
+    const sealed = relayPayload.sealedChat!;
+    assert.deepEqual(Object.keys(sealed.recipients).sort(), members.map((m) => m.pid).sort());
+
+    const openedNewcomer = await openChatPayload<StitchRelayPayload>({
+      sealed,
+      recipientPrismIds: [newcomer.pid],
+      hpkePrivateJwk: newcomer.hpke,
+    });
+    assert.equal(openedNewcomer?.type, 'verdant/thread-updated/1');
+    assert.equal(openedNewcomer?.governanceEvents?.length, 24);
+    assert.deepEqual(openedNewcomer?.governanceEvents, govEvents);
+
+    for (const existingMember of existing9) {
+      const openedExisting = await openChatPayload<StitchRelayPayload>({
+        sealed,
+        recipientPrismIds: [existingMember.pid],
+        hpkePrivateJwk: existingMember.hpke,
+      });
+      assert.equal(openedExisting?.type, 'verdant/thread-updated/1');
+      assert.equal(openedExisting?.thread?.mlsEpoch, 19);
+      assert.equal(openedExisting?.governanceEvents, undefined);
+    }
+
+    // Verify the serialized bundle fits cleanly under the 8192-byte IPNS identity CID head limit.
+    const kp = await createEd25519IpnsKeypair();
+    const mb = new VerdantIpnsMailboxClient({
+      writeRoutes: ['https://router.invalid'],
+      readGateways: [{ url: 'https://router.invalid', kind: 'delegated-routing' }],
+      initialState: { schema: 'verdant/ipns-mailbox-state/1', keypair: kp, sequence: 582 },
+    });
+    const prepBundle = await mb.prepareEnvelopeBundle(owner.identity, {
+      destinationKeyId: room.id,
+      payloadKind: 'mls-ciphertext',
+      payload: { relayPayload },
+    });
+    assert.ok(te.encode(prepBundle.envJson).byteLength < 8192);
+    assert.ok(prepBundle.signedDependencies.length < 35);
+  });
+
   it('a member without a key never holds a message: it goes sealed to held keys now and to the rest later', async () => {
     const client = new VerdantStitchSyncClient();
     const published: Array<{ payloadKind: string; payload: unknown }> = [];
