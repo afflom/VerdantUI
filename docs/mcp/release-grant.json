@@ -2,18 +2,18 @@
   "schema": "verdant/thread-event/1",
   "threadId": "thr-72ebd27b00db",
   "kind": "approval",
-  "at": "2026-12-06T09:41:03.764Z",
+  "at": "2026-12-06T10:00:14.262Z",
   "senderPrismId": "prism:afflom-27bcb0c3",
   "senderKind": "human",
   "mlsEpoch": 18,
   "body": "Approved",
   "data": {
-    "proposalDigest": "verdantui-v0.18.33@081c393ab32853ec4942f3387941e918ab459b82+mcp.sha256-8a358c139539a77df38827e4042667b3683e32c66c8b1f76601894563330312b",
+    "proposalDigest": "verdantui-v0.18.34@422e76a0c4ccd0d240f10a0fc864886435a753a4+mcp.sha256-8a358c139539a77df38827e4042667b3683e32c66c8b1f76601894563330312b",
     "decision": "grant"
   },
-  "id": "evt-695b92492064",
-  "digest": "blake3:695b92492064edb680539286797b08dc485a7b456332723adcb93311957f521b",
-  "signatureHex": "fbc4c8b077f6c267117f64402e8dbd8d3522751a921f265e3dbc365382d9c88863412ab35f025642e6c8b637c13f52a69b1877faea8fdca84d2bda2bfab73c94",
+  "id": "evt-d669cec933aa",
+  "digest": "blake3:d669cec933aade6d265e21eb1435d8726f2fb4f636fac5980737bfb856080357",
+  "signatureHex": "b55dc365daf50f29cd6e71360481b20f2998547dcf6b487754107f059db1cae1f6e76ac792af006a89f5ee8f9f7dc969857f4b2c4e58de57d4ce6f30606eeeaa",
   "publicKeyJwk": {
     "kty": "EC",
     "crv": "P-256",
