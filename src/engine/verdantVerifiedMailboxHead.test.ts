@@ -71,3 +71,81 @@ test('raw length, P256 payload mailbox binding, record ownership and signature a
     assert.deepEqual(await readVerifiedMailboxHead(name),good);
   }
 });
+
+test('falls back to in-memory monotonicity and conflict detection when IndexedDB aborts with QuotaExceededError', async () => {
+  const {name, value, record} = await fixture();
+  const origDesc = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  const stores = new Map<string, Map<string, unknown>>();
+  const mockIdb = {
+    open(_name: string, _version?: number) {
+      const req: Record<string, unknown> = {error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null};
+      const db = {
+        objectStoreNames: {contains: (s: string) => stores.has(s)},
+        createObjectStore: (s: string) => { stores.set(s, new Map()); },
+        close() {},
+        transaction(s: string, mode: 'readonly' | 'readwrite') {
+          let map = stores.get(s);
+          if (!map) {
+            map = new Map();
+            stores.set(s, map);
+          }
+          const tx: Record<string, unknown> = {error: null, oncomplete: null, onerror: null, onabort: null};
+          let pending = 0;
+          tx.objectStore = () => ({
+            get(k: string) {
+              pending += 1;
+              const r: Record<string, unknown> = {result: undefined, error: null, onsuccess: null, onerror: null};
+              queueMicrotask(() => {
+                pending -= 1;
+                r.result = map!.get(k);
+                (r.onsuccess as (() => void) | null)?.();
+                if (pending === 0) (tx.oncomplete as (() => void) | null)?.();
+              });
+              return r;
+            },
+            put() {
+              pending += 1;
+              queueMicrotask(() => {
+                pending -= 1;
+                if (mode === 'readwrite') {
+                  tx.error = new DOMException('Quota exceeded', 'QuotaExceededError');
+                  (tx.onabort as (() => void) | null)?.();
+                  return;
+                }
+                if (pending === 0) (tx.oncomplete as (() => void) | null)?.();
+              });
+              return {};
+            },
+          });
+          return tx;
+        },
+      };
+      req.result = db;
+      queueMicrotask(() => {
+        (req.onupgradeneeded as (() => void) | null)?.();
+        (req.onsuccess as (() => void) | null)?.();
+      });
+      return req;
+    },
+  };
+  Object.defineProperty(globalThis, 'indexedDB', {value: mockIdb, configurable: true, writable: true});
+
+  try {
+    const v1 = await value('first');
+    const first = await record(2, v1);
+    const lower = await record(1, v1);
+    const fork = await record(2, await value('fork'));
+    const second = await record(3, await value('second'));
+
+    assert.deepEqual(await commitVerifiedMailboxHead(name, first), {bytes: first, conflict: false});
+    assert.deepEqual(await readVerifiedMailboxHead(name), first);
+    assert.deepEqual(await commitVerifiedMailboxHead(name, lower), {bytes: first, conflict: false});
+    assert.deepEqual(await commitVerifiedMailboxHead(name, fork), {bytes: null, conflict: true});
+    assert.equal(await readVerifiedMailboxHead(name), null);
+    assert.deepEqual(await commitVerifiedMailboxHead(name, second), {bytes: second, conflict: false});
+    assert.deepEqual(await readVerifiedMailboxHead(name), second);
+  } finally {
+    if (origDesc) Object.defineProperty(globalThis, 'indexedDB', origDesc);
+    else delete (globalThis as {indexedDB?: unknown}).indexedDB;
+  }
+});

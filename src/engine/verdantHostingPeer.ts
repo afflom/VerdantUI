@@ -324,15 +324,35 @@ export class VerdantHostingPeer {
   }
 
   private async bootBrowserPeer(): Promise<void> {
+    const withStorageTimeout = <T,>(promise: Promise<T> | undefined, timeoutMs = 2_000): Promise<T | undefined> => {
+      if (!promise) return Promise.resolve(undefined);
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const timeout = new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => {
+          timer = null;
+          resolve(undefined);
+        }, timeoutMs);
+      });
+      return Promise.race([
+        promise.finally(() => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+        }),
+        timeout,
+      ]);
+    };
+
     try {
-      await navigator.storage?.persist?.();
+      await withStorageTimeout(navigator.storage?.persist?.());
     } catch {
       // Optional
     }
     // Bound custody dynamically by the origin's storage quota (matching kernel-page.mjs)
     // so multi-hundred-MB capsules like Studio (~962 MB, 21 shards) are admitted cleanly.
     try {
-      const est = await navigator.storage?.estimate?.();
+      const est = await withStorageTimeout(navigator.storage?.estimate?.());
       if (est?.quota && est.quota > 0) {
         this.quotaBytes = est.quota;
         this.custody.budget.setLimits({

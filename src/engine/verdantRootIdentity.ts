@@ -114,6 +114,42 @@ function createMemoryCustody(): RootCustodyStore {
 
 let cachedCustodyStore: RootCustodyStore | null = null;
 
+const NON_FATAL_CUSTODY_STORAGE_ERROR_NAMES = new Set([
+  'QuotaExceededError',
+  'AbortError',
+  'UnknownError',
+  'InvalidStateError',
+  'TransactionInactiveError',
+]);
+
+const NON_FATAL_CUSTODY_STORAGE_MESSAGE_RE =
+  /QuotaExceededError|IndexedDB (?:put|delete|open) (?:aborted|failed|blocked)/i;
+
+/**
+ * Returns true when an error from IndexedDB custody is a recoverable browser storage error
+ * (e.g., QuotaExceededError or transaction abort) rather than a cryptographic/monotonicity `Refusal`.
+ */
+export function isNonFatalCustodyStorageError(err: unknown): boolean {
+  if (err instanceof Refusal || err == null) return false;
+  if (typeof err !== 'object' && typeof err !== 'string') return false;
+  const name =
+    typeof err === 'object' && typeof (err as { name?: unknown }).name === 'string'
+      ? (err as { name: string }).name
+      : '';
+  if (NON_FATAL_CUSTODY_STORAGE_ERROR_NAMES.has(name)) {
+    return true;
+  }
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && typeof (err as { message?: unknown }).message === 'string'
+        ? (err as { message: string }).message
+        : typeof err === 'string'
+          ? err
+          : '';
+  return NON_FATAL_CUSTODY_STORAGE_MESSAGE_RE.test(message);
+}
+
 export function openRootIdentityCustody(): RootCustodyStore {
   if (cachedCustodyStore) return cachedCustodyStore;
   if (typeof indexedDB === 'undefined') {
@@ -132,47 +168,108 @@ export function openRootIdentityCustody(): RootCustodyStore {
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
+      req.onblocked = () => reject(new Error('IndexedDB open blocked'));
     });
 
   cachedCustodyStore = {
     async get(key) {
       const db = await openDb();
       return new Promise<RootIdentityRecord | null>((resolve, reject) => {
+        let settled = false;
+        let resultValue: RootIdentityRecord | null = null;
+        const finishResolve = () => {
+          if (settled) return;
+          settled = true;
+          try {
+            db.close();
+          } catch {
+            // Ignore close error
+          }
+          resolve(resultValue);
+        };
+        const finishReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          try {
+            db.close();
+          } catch {
+            // Ignore close error
+          }
+          reject(err);
+        };
         const tx = db.transaction(IDB_STORE, 'readonly');
         const req = tx.objectStore(IDB_STORE).get(key);
-        req.onsuccess = () => resolve((req.result as RootIdentityRecord | undefined) ?? null);
-        req.onerror = () => reject(req.error ?? new Error('IndexedDB get failed'));
-        tx.oncomplete = () => db.close();
+        req.onsuccess = () => {
+          resultValue = (req.result as RootIdentityRecord | undefined) ?? null;
+        };
+        req.onerror = () => finishReject(req.error ?? new Error('IndexedDB get failed'));
+        tx.onerror = () => finishReject(tx.error ?? req.error ?? new Error('IndexedDB get failed'));
+        tx.onabort = () => finishReject(tx.error ?? req.error ?? new Error('IndexedDB get aborted'));
+        tx.oncomplete = finishResolve;
       });
     },
     async put(key, value) {
       const db = await openDb();
       return new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(IDB_STORE, 'readwrite');
-        tx.objectStore(IDB_STORE).put(value, key);
-        tx.oncomplete = () => {
-          db.close();
+        let settled = false;
+        const finishResolve = () => {
+          if (settled) return;
+          settled = true;
+          try {
+            db.close();
+          } catch {
+            // Ignore close error
+          }
           resolve();
         };
-        tx.onerror = () => {
-          db.close();
-          reject(tx.error ?? new Error('IndexedDB put failed'));
+        const finishReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          try {
+            db.close();
+          } catch {
+            // Ignore close error
+          }
+          reject(err);
         };
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const req = tx.objectStore(IDB_STORE).put(value, key);
+        req.onerror = () => finishReject(req.error ?? new Error('IndexedDB put failed'));
+        tx.oncomplete = finishResolve;
+        tx.onerror = () => finishReject(tx.error ?? req.error ?? new Error('IndexedDB put failed'));
+        tx.onabort = () => finishReject(tx.error ?? req.error ?? new Error('IndexedDB put aborted'));
       });
     },
     async delete(key) {
       const db = await openDb();
       return new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(IDB_STORE, 'readwrite');
-        tx.objectStore(IDB_STORE).delete(key);
-        tx.oncomplete = () => {
-          db.close();
+        let settled = false;
+        const finishResolve = () => {
+          if (settled) return;
+          settled = true;
+          try {
+            db.close();
+          } catch {
+            // Ignore close error
+          }
           resolve();
         };
-        tx.onerror = () => {
-          db.close();
-          reject(tx.error ?? new Error('IndexedDB delete failed'));
+        const finishReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          try {
+            db.close();
+          } catch {
+            // Ignore close error
+          }
+          reject(err);
         };
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const req = tx.objectStore(IDB_STORE).delete(key);
+        req.onerror = () => finishReject(req.error ?? new Error('IndexedDB delete failed'));
+        tx.oncomplete = finishResolve;
+        tx.onerror = () => finishReject(tx.error ?? req.error ?? new Error('IndexedDB delete failed'));
+        tx.onabort = () => finishReject(tx.error ?? req.error ?? new Error('IndexedDB delete aborted'));
       });
     },
   };
@@ -519,24 +616,36 @@ export async function updateRootMailboxProgress(
       `IPNS sequence ${progress.sequence} is below held sequence ${currentSeq}`,
     );
   }
-  const updated: RootIdentityRecord = {
-    ...root,
-    boundKeys: {
-      ...(root.boundKeys ?? {}),
-      ipns: progress.keypair,
-      ipnsSequence: progress.sequence,
-      ...(progress.lastEnvelopeJson !== undefined
-        ? { ipnsLastEnvelopeJson: progress.lastEnvelopeJson }
-        : {}),
-      ...(progress.lastEnvelopeId !== undefined
-        ? { ipnsLastEnvelopeId: progress.lastEnvelopeId }
-        : {}),
-      ...(progress.lastEnvelopeDigest !== undefined
-        ? { ipnsLastEnvelopeDigest: progress.lastEnvelopeDigest }
-        : {}),
-    },
-  };
-  await custody.put(ROOT, updated);
+  const unchanged =
+    currentSeq === progress.sequence &&
+    root.boundKeys?.ipns?.ipnsName === progress.keypair.ipnsName &&
+    root.boundKeys?.ipns?.publicKeyJwk?.x === progress.keypair.publicKeyJwk?.x &&
+    (progress.lastEnvelopeId === undefined ||
+      root.boundKeys?.ipnsLastEnvelopeId === progress.lastEnvelopeId) &&
+    (progress.lastEnvelopeDigest === undefined ||
+      root.boundKeys?.ipnsLastEnvelopeDigest === progress.lastEnvelopeDigest) &&
+    (progress.lastEnvelopeJson === undefined ||
+      root.boundKeys?.ipnsLastEnvelopeJson === progress.lastEnvelopeJson);
+  if (!unchanged) {
+    const updated: RootIdentityRecord = {
+      ...root,
+      boundKeys: {
+        ...(root.boundKeys ?? {}),
+        ipns: progress.keypair,
+        ipnsSequence: progress.sequence,
+        ...(progress.lastEnvelopeJson !== undefined
+          ? { ipnsLastEnvelopeJson: progress.lastEnvelopeJson }
+          : {}),
+        ...(progress.lastEnvelopeId !== undefined
+          ? { ipnsLastEnvelopeId: progress.lastEnvelopeId }
+          : {}),
+        ...(progress.lastEnvelopeDigest !== undefined
+          ? { ipnsLastEnvelopeDigest: progress.lastEnvelopeDigest }
+          : {}),
+      },
+    };
+    await custody.put(ROOT, updated);
+  }
   if (cachedBootResult && custody === openRootIdentityCustody()) {
     cachedBootResult = {
       ...cachedBootResult,

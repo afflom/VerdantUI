@@ -35,6 +35,9 @@ import * as HistoryKappa from '../generated/studio/history-kappa.mjs';
 import { verifyEnvelope as studioVerifyEnvelope } from '../generated/studio/history-envelope.mjs';
 import {
   ENCRYPTED_CHAT_SCHEMA,
+  hasArchivedIpnsPacket,
+  lastEncryptedArchiveKey,
+  listEncryptedArchiveKeys,
   loadEncryptedChatArchive,
   openChatPayload,
   saveEncryptedChatArchive,
@@ -837,6 +840,135 @@ describe('Studio-Generated Identity, History, Secure Push & MCP Cutover Suite (3
       }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to memoryArchive overlay cleanly when IndexedDB archive writes abort with QuotaExceededError', async () => {
+    const custody = makeMemoryCustody();
+    const legacy = makeMemoryLegacy();
+    const booted = await bootBrowserRootIdentity({ custody, legacy });
+    const origIdbDesc = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+    const origKeyRangeDesc = Object.getOwnPropertyDescriptor(globalThis, 'IDBKeyRange');
+
+    const mockIdb = {
+      open(_name: string, _version?: number) {
+        const req: Record<string, unknown> = { error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+        const db = {
+          objectStoreNames: { contains: () => true },
+          createObjectStore: () => {},
+          close() {},
+          transaction(_store: string, mode: 'readonly' | 'readwrite') {
+            const tx: Record<string, unknown> = { error: null, oncomplete: null, onerror: null, onabort: null };
+            let pending = 0;
+            tx.objectStore = () => ({
+              get() {
+                pending += 1;
+                const r: Record<string, unknown> = { result: undefined, error: null, onsuccess: null, onerror: null };
+                queueMicrotask(() => {
+                  pending -= 1;
+                  (r.onsuccess as (() => void) | null)?.();
+                  if (pending === 0) (tx.oncomplete as (() => void) | null)?.();
+                });
+                return r;
+              },
+              getKey() {
+                pending += 1;
+                const r: Record<string, unknown> = { result: undefined, error: null, onsuccess: null, onerror: null };
+                queueMicrotask(() => {
+                  pending -= 1;
+                  (r.onsuccess as (() => void) | null)?.();
+                  if (pending === 0) (tx.oncomplete as (() => void) | null)?.();
+                });
+                return r;
+              },
+              getAllKeys() {
+                pending += 1;
+                const r: Record<string, unknown> = { result: [], error: null, onsuccess: null, onerror: null };
+                queueMicrotask(() => {
+                  pending -= 1;
+                  (r.onsuccess as (() => void) | null)?.();
+                  if (pending === 0) (tx.oncomplete as (() => void) | null)?.();
+                });
+                return r;
+              },
+              openKeyCursor() {
+                pending += 1;
+                const r: Record<string, unknown> = { result: null, error: null, onsuccess: null, onerror: null };
+                queueMicrotask(() => {
+                  pending -= 1;
+                  (r.onsuccess as (() => void) | null)?.();
+                  if (pending === 0) (tx.oncomplete as (() => void) | null)?.();
+                });
+                return r;
+              },
+              put() {
+                pending += 1;
+                queueMicrotask(() => {
+                  pending -= 1;
+                  if (mode === 'readwrite') {
+                    tx.error = new DOMException('Quota exceeded', 'QuotaExceededError');
+                    (tx.onabort as (() => void) | null)?.();
+                  } else if (pending === 0) {
+                    (tx.oncomplete as (() => void) | null)?.();
+                  }
+                });
+                return {};
+              },
+              delete() {
+                return {};
+              },
+            });
+            return tx;
+          },
+        };
+        req.result = db;
+        queueMicrotask(() => {
+          (req.onupgradeneeded as (() => void) | null)?.();
+          (req.onsuccess as (() => void) | null)?.();
+        });
+        return req;
+      },
+    };
+    Object.defineProperty(globalThis, 'indexedDB', { value: mockIdb, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'IDBKeyRange', {
+      value: { bound: (lower: string, upper: string) => ({ lower, upper }) },
+      configurable: true,
+      writable: true,
+    });
+
+    const prefix = `quota-overlay-${Date.now()}/`;
+    const k1 = `${prefix}001`;
+    const k2 = `${prefix}002`;
+    let v1: string | null = null;
+    try {
+      await saveEncryptedChatArchive(k1, { msg: 'first' }, booted.keys.hpke.x!, {
+        expectedVersion: null,
+        committed: (v) => { v1 = v; },
+      });
+      assert.ok(v1);
+      const loaded1 = await loadEncryptedChatArchive<{ msg: string }>(k1, booted.keys.hpke, true);
+      assert.equal(loaded1?.msg, 'first');
+
+      await saveEncryptedChatArchive(
+        k2,
+        { msg: 'second' },
+        booted.keys.hpke.x!,
+        {
+          admittedKeys: [k2],
+          retireKeys: [k1],
+          guardAdmissionWith: booted.keys.hpke,
+        },
+      );
+      assert.equal(await loadEncryptedChatArchive(k1, booted.keys.hpke, true), null);
+      assert.equal((await loadEncryptedChatArchive<{ msg: string }>(k2, booted.keys.hpke, true))?.msg, 'second');
+      assert.equal(await hasArchivedIpnsPacket(k2, booted.keys.hpke), true);
+      assert.deepEqual(await listEncryptedArchiveKeys(prefix), [k2]);
+      assert.equal(await lastEncryptedArchiveKey(prefix), k2);
+    } finally {
+      if (origIdbDesc) Object.defineProperty(globalThis, 'indexedDB', origIdbDesc);
+      else delete (globalThis as { indexedDB?: unknown }).indexedDB;
+      if (origKeyRangeDesc) Object.defineProperty(globalThis, 'IDBKeyRange', origKeyRangeDesc);
+      else delete (globalThis as { IDBKeyRange?: unknown }).IDBKeyRange;
     }
   });
 });

@@ -2298,20 +2298,46 @@ async function hasOpfsEntry(dir: FileSystemDirectoryHandle, name: string): Promi
   }
 }
 
+const DEFAULT_STORAGE_API_TIMEOUT_MS = 2_000;
+
+function raceWithStorageTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+  const safeMs = Math.max(1, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => {
+      timer = null;
+      resolve(undefined);
+    }, safeMs);
+  });
+  return Promise.race([
+    promise.finally(() => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    }),
+    timeoutPromise,
+  ]);
+}
+
 async function estimateAvailableOpfsSpace(
   override?: () => Promise<{ usage: number; quota: number }>,
+  timeoutMs = DEFAULT_STORAGE_API_TIMEOUT_MS,
 ): Promise<{ usage: number; quota: number; free: number }> {
   try {
     if (override) {
-      const est = await override();
-      const usage = Math.max(0, est.usage);
-      const quota = Math.max(0, est.quota);
-      return { usage, quota, free: quota > 0 ? Math.max(0, quota - usage) : Number.MAX_SAFE_INTEGER };
+      const est = await raceWithStorageTimeout(override(), timeoutMs);
+      if (est) {
+        const usage = Math.max(0, est.usage);
+        const quota = Math.max(0, est.quota);
+        return { usage, quota, free: quota > 0 ? Math.max(0, quota - usage) : Number.MAX_SAFE_INTEGER };
+      }
+      return { usage: 0, quota: 0, free: Number.MAX_SAFE_INTEGER };
     }
     if (typeof navigator !== 'undefined' && typeof navigator.storage?.estimate === 'function') {
-      const est = await navigator.storage.estimate();
-      const usage = est.usage ?? 0;
-      const quota = est.quota ?? 0;
+      const est = await raceWithStorageTimeout(navigator.storage.estimate(), timeoutMs);
+      const usage = est?.usage ?? 0;
+      const quota = est?.quota ?? 0;
       if (quota > 0) {
         return { usage, quota, free: Math.max(0, quota - usage) };
       }
@@ -3757,7 +3783,9 @@ export async function streamFileToVramBacking(
 /** Lists all committed, demand-cached, & partial GGUF models in OPFS plus browser storage quota. */
 export async function inspectOpfsVramStorage(
   dirOverride?: FileSystemDirectoryHandle,
+  opts?: { readonly storageTimeoutMs?: number },
 ): Promise<OpfsQuotaSnapshot> {
+  const storageTimeoutMs = opts?.storageTimeoutMs ?? DEFAULT_STORAGE_API_TIMEOUT_MS;
   const supported =
     Boolean(dirOverride) ||
     (typeof navigator !== 'undefined' && typeof navigator.storage?.getDirectory === 'function');
@@ -3766,12 +3794,12 @@ export async function inspectOpfsVramStorage(
   let persisted = false;
   try {
     if (typeof navigator !== 'undefined' && typeof navigator.storage?.estimate === 'function') {
-      const est = await navigator.storage.estimate();
-      usageBytes = est.usage ?? 0;
-      quotaBytes = est.quota ?? 0;
+      const est = await raceWithStorageTimeout(navigator.storage.estimate(), storageTimeoutMs);
+      usageBytes = est?.usage ?? 0;
+      quotaBytes = est?.quota ?? 0;
     }
     if (typeof navigator !== 'undefined' && typeof navigator.storage?.persisted === 'function') {
-      persisted = await navigator.storage.persisted();
+      persisted = (await raceWithStorageTimeout(navigator.storage.persisted(), storageTimeoutMs)) ?? false;
     }
   } catch {
     // Ignore estimate error

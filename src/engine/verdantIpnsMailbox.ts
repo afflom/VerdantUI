@@ -56,6 +56,7 @@ import {
 } from './verdantGatewayRegistry';
 import {
   bootBrowserRootIdentity,
+  isNonFatalCustodyStorageError,
   updateRootMailboxProgress,
 } from './verdantRootIdentity';
 
@@ -391,6 +392,7 @@ export interface MailboxReservationStore {
     readonly digest: string;
     readonly envelopeJson: string;
   }): Promise<MailboxCheckpoint>;
+  releaseReservation?(mailboxId: string, reservationId: string, fenceToken: number): Promise<void>;
   loadCheckpoint(mailboxId: string): Promise<MailboxCheckpoint | null>;
   saveCheckpoint(checkpoint: MailboxCheckpoint): Promise<void>;
   /** Tracks live in-flight publication turns in-process so competing events can await turn settlement cleanly. */
@@ -656,6 +658,24 @@ export class MemoryMailboxReservationStore implements MailboxReservationStore {
       this.reservations.delete(params.mailboxId);
       this.storageRemove(`res:${params.mailboxId}`);
       return nextCp;
+    });
+  }
+
+  async releaseReservation(mailboxId: string, reservationId: string, fenceToken: number): Promise<void> {
+    return this.runLocked(mailboxId, async () => {
+      const existing = await this.loadReservation(mailboxId);
+      if (
+        !existing ||
+        existing.reservationId !== reservationId ||
+        existing.fenceToken !== fenceToken ||
+        existing.state !== 'reserved' ||
+        existing.candidateRecordBase64 ||
+        existing.outcomeUnknown
+      ) {
+        return;
+      }
+      this.reservations.delete(mailboxId);
+      this.storageRemove(`res:${mailboxId}`);
     });
   }
 
@@ -975,13 +995,21 @@ export class VerdantIpnsMailboxClient {
 
   private async persistState(): Promise<void> {
     if (!this.state || this.usesInjectedState) return;
-    await updateRootMailboxProgress({
-      keypair: this.state.keypair,
-      sequence: this.state.sequence,
-      lastEnvelopeJson: this.state.lastEnvelopeJson,
-      lastEnvelopeId: this.state.lastEnvelopeId,
-      lastEnvelopeDigest: this.state.lastEnvelopeDigest,
-    });
+    try {
+      await updateRootMailboxProgress({
+        keypair: this.state.keypair,
+        sequence: this.state.sequence,
+        lastEnvelopeJson: this.state.lastEnvelopeJson,
+        lastEnvelopeId: this.state.lastEnvelopeId,
+        lastEnvelopeDigest: this.state.lastEnvelopeDigest,
+      });
+    } catch (err) {
+      if (isNonFatalCustodyStorageError(err)) {
+        console.warn('[verdant-mailbox] custody progress mirror write skipped after non-fatal storage error:', err);
+        return;
+      }
+      throw err;
+    }
   }
 
   getLocalIpnsName(): string | null {
@@ -1196,14 +1224,21 @@ export class VerdantIpnsMailboxClient {
     const headSeq = race.winner.sequence;
     const headEnvJson = JSON.stringify(headEnv);
     if (headEnv.id === params.envelopeId || headEnv.digest === params.envelopeDigest) {
-      this.state = {
-        ...st,
-        sequence: Math.max(st.sequence, headSeq),
-        lastEnvelopeJson: headEnvJson,
-        lastEnvelopeId: headEnv.id,
-        lastEnvelopeDigest: headEnv.digest,
-      };
-      await this.persistState();
+      const changed =
+        headSeq > st.sequence ||
+        st.lastEnvelopeId !== headEnv.id ||
+        st.lastEnvelopeDigest !== headEnv.digest ||
+        st.lastEnvelopeJson !== headEnvJson;
+      if (changed) {
+        this.state = {
+          ...st,
+          sequence: Math.max(st.sequence, headSeq),
+          lastEnvelopeJson: headEnvJson,
+          lastEnvelopeId: headEnv.id,
+          lastEnvelopeDigest: headEnv.digest,
+        };
+        await this.persistState();
+      }
       return {
         status: 'committed',
         headSeq,
@@ -1615,65 +1650,72 @@ export class VerdantIpnsMailboxClient {
             preparedBytesPersisted: Boolean(res.candidateRecordBase64 && res.envelopeJson),
           }) === 'prepareReservedRecord'
         ) {
-          // Ensure parent state adopts both durable checkpoint and any higher authoritative live head.
-          const liveRec = await this.reconcileHead({
-            envelopeId: res.verifiedParentEnvelopeId ?? '',
-            envelopeDigest: res.verifiedParentEnvelopeDigest ?? '',
-          });
-          if (liveRec.headEnvelopeJson && liveRec.headSeq > (this.state?.sequence ?? 0)) {
-            await store.saveCheckpoint({
-              schema: 'verdant/mailbox-checkpoint/1',
-              mailboxId,
-              sequence: liveRec.headSeq,
-              fenceToken: myFenceToken,
-              envelopeId: liveRec.headEnvelopeId!,
-              digest: liveRec.headEnvelopeDigest!,
-              envelopeJson: liveRec.headEnvelopeJson,
-              updatedAt: new Date().toISOString(),
+          try {
+            // Ensure parent state adopts both durable checkpoint and any higher authoritative live head.
+            const liveRec = await this.reconcileHead({
+              envelopeId: res.verifiedParentEnvelopeId ?? '',
+              envelopeDigest: res.verifiedParentEnvelopeDigest ?? '',
             });
-            const curSt = await this.ensureMailboxState();
-            this.state = {
-              ...curSt,
-              sequence: liveRec.headSeq,
-              lastEnvelopeJson: liveRec.headEnvelopeJson,
-              lastEnvelopeId: liveRec.headEnvelopeId,
-              lastEnvelopeDigest: liveRec.headEnvelopeDigest,
-            };
+            if (liveRec.headEnvelopeJson && liveRec.headSeq > (this.state?.sequence ?? 0)) {
+              await store.saveCheckpoint({
+                schema: 'verdant/mailbox-checkpoint/1',
+                mailboxId,
+                sequence: liveRec.headSeq,
+                fenceToken: myFenceToken,
+                envelopeId: liveRec.headEnvelopeId!,
+                digest: liveRec.headEnvelopeDigest!,
+                envelopeJson: liveRec.headEnvelopeJson,
+                updatedAt: new Date().toISOString(),
+              });
+              const curSt = await this.ensureMailboxState();
+              this.state = {
+                ...curSt,
+                sequence: liveRec.headSeq,
+                lastEnvelopeJson: liveRec.headEnvelopeJson,
+                lastEnvelopeId: liveRec.headEnvelopeId,
+                lastEnvelopeDigest: liveRec.headEnvelopeDigest,
+              };
+            }
+            const bundle = await this.prepareEnvelopeBundle(identity, {
+              ...params,
+              idempotencyKey: eventId,
+            });
+            const serializedDeps: SerializedSignedDependency[] = bundle.signedDependencies.map((d) => ({
+              ipnsName: d.ipnsName,
+              recordBase64: encodeBytesBase64(d.recordBytes),
+              role: d.role,
+              partRef: d.partRef,
+            }));
+            res = await store.runLocked(mailboxId, () =>
+              store.saveReservation(
+                {
+                  ...res,
+                  verifiedParentSeq: bundle.seq - 1,
+                  ...(bundle.prev
+                    ? {
+                        verifiedParentEnvelopeId: bundle.prev.id,
+                        verifiedParentEnvelopeDigest: bundle.prev.digest,
+                      }
+                    : {}),
+                  nextSequence: bundle.seq,
+                  envelopeId: bundle.envelope.id,
+                  envelopeDigest: bundle.envelope.digest,
+                  envelopeJson: bundle.envJson,
+                  candidateRecordBase64: encodeBytesBase64(bundle.recordBytes),
+                  signedDependencies: serializedDeps,
+                  ...(bundle.prev ? { prev: bundle.prev } : {}),
+                  state: 'prepared',
+                  outcomeUnknown: false,
+                },
+                { expectedFenceToken: myFenceToken },
+              ),
+            );
+          } catch (prepErr) {
+            if (res.state === 'reserved' && !res.candidateRecordBase64 && !res.outcomeUnknown) {
+              await store.releaseReservation?.(mailboxId, res.reservationId, myFenceToken)?.catch(() => undefined);
+            }
+            throw prepErr;
           }
-          const bundle = await this.prepareEnvelopeBundle(identity, {
-            ...params,
-            idempotencyKey: eventId,
-          });
-          const serializedDeps: SerializedSignedDependency[] = bundle.signedDependencies.map((d) => ({
-            ipnsName: d.ipnsName,
-            recordBase64: encodeBytesBase64(d.recordBytes),
-            role: d.role,
-            partRef: d.partRef,
-          }));
-          res = await store.runLocked(mailboxId, () =>
-            store.saveReservation(
-              {
-                ...res,
-                verifiedParentSeq: bundle.seq - 1,
-                ...(bundle.prev
-                  ? {
-                      verifiedParentEnvelopeId: bundle.prev.id,
-                      verifiedParentEnvelopeDigest: bundle.prev.digest,
-                    }
-                  : {}),
-                nextSequence: bundle.seq,
-                envelopeId: bundle.envelope.id,
-                envelopeDigest: bundle.envelope.digest,
-                envelopeJson: bundle.envJson,
-                candidateRecordBase64: encodeBytesBase64(bundle.recordBytes),
-                signedDependencies: serializedDeps,
-                ...(bundle.prev ? { prev: bundle.prev } : {}),
-                state: 'prepared',
-                outcomeUnknown: false,
-              },
-              { expectedFenceToken: myFenceToken },
-            ),
-          );
         }
 
         // Reconstruct exact persisted bundle bytes (never re-sign under an existing prepared reservation).

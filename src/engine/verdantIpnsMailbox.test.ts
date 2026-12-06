@@ -3,8 +3,15 @@ import { describe, it } from 'node:test';
 import { createPrismIdentity } from './stitchKernelCustody';
 import {
   VerdantIpnsMailboxClient,
+  MemoryMailboxReservationStore,
   fetchPartRecord,
 } from './verdantIpnsMailbox';
+import {
+  openRootIdentityCustody,
+  resetRootIdentityCacheForTests,
+  ROOT,
+  updateRootMailboxProgress,
+} from './verdantRootIdentity';
 import { resetGatewayCooldowns } from './verdantOpenTransport';
 
 describe('VerdantIpnsMailboxClient (browser + MCP public-IPFS IPNS V2 + prev catch-up)', () => {
@@ -361,4 +368,252 @@ itCdn('reconciles only the verified predecessor of the highest agreed head acros
     }
     if (scenario === 'older') assert.ok(!partFetches.includes('second.example'), 'stale head must not authorize archive reads');
   }
+});
+
+function createAbortableMockIndexedDb() {
+  const stores = new Map<string, Map<string, unknown>>();
+  let abortWrites = false;
+  let putAttempts = 0;
+
+  const ensureStore = (name: string) => {
+    let s = stores.get(name);
+    if (!s) {
+      s = new Map<string, unknown>();
+      stores.set(name, s);
+    }
+    return s;
+  };
+
+  const mockIndexedDb = {
+    open(_name: string, _version?: number) {
+      const req: {
+        result?: unknown;
+        error: unknown;
+        onupgradeneeded: ((ev?: unknown) => void) | null;
+        onsuccess: ((ev?: unknown) => void) | null;
+        onerror: ((ev?: unknown) => void) | null;
+        onblocked: ((ev?: unknown) => void) | null;
+      } = {
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      const db = {
+        objectStoreNames: {
+          contains: (storeName: string) => stores.has(storeName),
+        },
+        createObjectStore(storeName: string) {
+          ensureStore(storeName);
+        },
+        close() {},
+        transaction(storeName: string, mode: 'readonly' | 'readwrite') {
+          const storeMap = ensureStore(storeName);
+          const tx: {
+            error: unknown;
+            oncomplete: ((ev?: unknown) => void) | null;
+            onerror: ((ev?: unknown) => void) | null;
+            onabort: ((ev?: unknown) => void) | null;
+            objectStore: (s: string) => {
+              get: (k: string) => Record<string, unknown>;
+              put: (v: unknown, k: string) => Record<string, unknown>;
+              delete: (k: string) => Record<string, unknown>;
+            };
+          } = {
+            error: null,
+            oncomplete: null,
+            onerror: null,
+            onabort: null,
+            objectStore() {
+              return {
+                get(k: string) {
+                  const getReq: {
+                    result: unknown;
+                    error: unknown;
+                    onsuccess: ((ev?: unknown) => void) | null;
+                    onerror: ((ev?: unknown) => void) | null;
+                  } = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    getReq.result = storeMap.get(k);
+                    getReq.onsuccess?.({});
+                    tx.oncomplete?.({});
+                  });
+                  return getReq as unknown as Record<string, unknown>;
+                },
+                put(v: unknown, k: string) {
+                  putAttempts += 1;
+                  const putReq: { error: unknown; onerror: ((ev?: unknown) => void) | null } = {
+                    error: null,
+                    onerror: null,
+                  };
+                  queueMicrotask(() => {
+                    if (mode === 'readwrite' && abortWrites) {
+                      tx.error = new DOMException('Quota exceeded', 'QuotaExceededError');
+                      tx.onabort?.({});
+                      return;
+                    }
+                    storeMap.set(k, structuredClone(v));
+                    tx.oncomplete?.({});
+                  });
+                  return putReq as unknown as Record<string, unknown>;
+                },
+                delete(k: string) {
+                  const delReq: { error: unknown; onerror: ((ev?: unknown) => void) | null } = {
+                    error: null,
+                    onerror: null,
+                  };
+                  queueMicrotask(() => {
+                    if (mode === 'readwrite' && abortWrites) {
+                      tx.error = new DOMException('Quota exceeded', 'QuotaExceededError');
+                      tx.onabort?.({});
+                      return;
+                    }
+                    storeMap.delete(k);
+                    tx.oncomplete?.({});
+                  });
+                  return delReq as unknown as Record<string, unknown>;
+                },
+              };
+            },
+          };
+          return tx;
+        },
+      };
+      req.result = db;
+      queueMicrotask(() => {
+        req.onupgradeneeded?.({});
+        req.onsuccess?.({});
+      });
+      return req;
+    },
+  };
+
+  return {
+    mockIndexedDb,
+    setAbortWrites(v: boolean) {
+      abortWrites = v;
+    },
+    getPutAttempts() {
+      return putAttempts;
+    },
+    resetPutAttempts() {
+      putAttempts = 0;
+    },
+  };
+}
+
+describe('IndexedDB tx.onabort QuotaExceededError resilience & unprepared reservation cleanup', () => {
+  it('rejects on tx.onabort, skips unchanged progress puts, completes publishWithMailboxReservation on QuotaExceededError, and releases failed unprepared reservations', async () => {
+    const origIndexedDbDesc = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+    const mockIdb = createAbortableMockIndexedDb();
+    Object.defineProperty(globalThis, 'indexedDB', {
+      value: mockIdb.mockIndexedDb,
+      configurable: true,
+      writable: true,
+    });
+    resetRootIdentityCacheForTests();
+
+    try {
+      const sender = await createPrismIdentity({ slug: 'afflom-quota', carrier: 'browser' });
+      const headStore = new Map<string, Uint8Array>();
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = new URL(String(input));
+        const name = decodeURIComponent(url.pathname.split('/').pop() ?? '');
+        if (init?.method === 'PUT') {
+          headStore.set(name, new Uint8Array(init.body as ArrayBuffer));
+          return new Response(null, { status: 200 });
+        }
+        const rec = headStore.get(name);
+        return rec ? new Response(rec.slice(), { status: 200 }) : new Response('not found', { status: 404 });
+      };
+
+      const resStore = new MemoryMailboxReservationStore();
+      const client = new VerdantIpnsMailboxClient({
+        routingUrl: 'https://delegated-ipfs.dev',
+        fetchImpl: mockFetch,
+        reservationStore: resStore,
+      });
+
+      // Boot and publish seq 1 while IDB writes succeed
+      const first = await client.publishWithMailboxReservation(sender, {
+        destinationKeyId: 'thr-quota',
+        idempotencyKey: 'evt-quota-1',
+        payload: { body: 'initial send' },
+      });
+      assert.equal(first.ok, true, first.error);
+      assert.equal(first.seq, 1);
+
+      const custody = openRootIdentityCustody();
+      const rootBefore = await custody.get(ROOT);
+      assert.ok(rootBefore?.boundKeys?.ipns);
+
+      // Now simulate Chrome storage pressure causing readwrite tx.onabort(QuotaExceededError)
+      mockIdb.setAbortWrites(true);
+
+      // 1. Direct custody put() and delete() reject cleanly on tx.onabort instead of hanging forever
+      await assert.rejects(
+        () => custody.put(ROOT, rootBefore),
+        (err: unknown) => err instanceof DOMException && err.name === 'QuotaExceededError',
+      );
+      await assert.rejects(
+        () => custody.delete!(ROOT),
+        (err: unknown) => err instanceof DOMException && err.name === 'QuotaExceededError',
+      );
+
+      // 2. Unchanged updateRootMailboxProgress skips redundant custody.put() completely
+      mockIdb.resetPutAttempts();
+      await updateRootMailboxProgress(
+        {
+          keypair: rootBefore.boundKeys.ipns,
+          sequence: Number(rootBefore.boundKeys.ipnsSequence ?? 0),
+          lastEnvelopeId: rootBefore.boundKeys.ipnsLastEnvelopeId,
+          lastEnvelopeDigest: rootBefore.boundKeys.ipnsLastEnvelopeDigest,
+          lastEnvelopeJson: rootBefore.boundKeys.ipnsLastEnvelopeJson,
+        },
+        custody,
+      );
+      assert.equal(mockIdb.getPutAttempts(), 0, 'unchanged progress must skip custody.put');
+
+      // 3. Advancing publishWithMailboxReservation completes seq 2 even though custody.put aborts with QuotaExceededError
+      const second = await client.publishWithMailboxReservation(sender, {
+        destinationKeyId: 'thr-quota',
+        idempotencyKey: 'evt-quota-2',
+        payload: { body: 'second send during idb quota abort' },
+      });
+      assert.equal(second.ok, true, second.error);
+      assert.equal(second.seq, 2);
+      const cp = await resStore.loadCheckpoint(first.ipnsName);
+      assert.equal(cp?.sequence, 2);
+
+      // 4. Failed prepare phase releases unprepared 'reserved' stub cleanly
+      const origPrepare = (client as unknown as { prepareEnvelopeBundle: () => Promise<never> })
+        .prepareEnvelopeBundle;
+      (client as unknown as { prepareEnvelopeBundle: () => Promise<never> }).prepareEnvelopeBundle = async () => {
+        throw new Error('simulated prepare failure');
+      };
+      await assert.rejects(
+        () =>
+          client.publishWithMailboxReservation(sender, {
+            destinationKeyId: 'thr-quota',
+            idempotencyKey: 'evt-quota-3',
+            payload: { body: 'should release unprepared reservation' },
+          }),
+        /simulated prepare failure/,
+      );
+      (client as unknown as { prepareEnvelopeBundle: typeof origPrepare }).prepareEnvelopeBundle = origPrepare;
+      assert.equal(
+        await resStore.loadReservation(first.ipnsName),
+        null,
+        'failed preparation must release unprepared reservation stub instead of wedging subsequent sends',
+      );
+    } finally {
+      resetRootIdentityCacheForTests();
+      if (origIndexedDbDesc) {
+        Object.defineProperty(globalThis, 'indexedDB', origIndexedDbDesc);
+      } else {
+        delete (globalThis as { indexedDB?: unknown }).indexedDB;
+      }
+    }
+  });
 });

@@ -1,5 +1,6 @@
 import {verifyEnvelopeV2} from './verdantEnvelopeV2';
 import {deriveEd25519IpnsName, extractEd25519PubKeyFromIpnsName, verifyAndDecodeIpnsV2Record} from './verdantOpenTransport';
+import {isNonFatalCustodyStorageError} from './verdantRootIdentity';
 
 const DATABASE = 'verdant-verified-mailbox-heads-v1';
 const STORE = 'heads';
@@ -52,8 +53,14 @@ async function openStore(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return null;
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DATABASE, 1);
-    req.onupgradeneeded = () => { req.result.createObjectStore(STORE); };
-    req.onerror = () => reject(req.error);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE)) {
+        db.createObjectStore(STORE);
+      }
+    };
+    req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
+    req.onblocked = () => reject(new Error('IndexedDB open blocked'));
     req.onsuccess = () => {
       const db = req.result;
       db.onversionchange = () => db.close();
@@ -62,14 +69,43 @@ async function openStore(): Promise<IDBDatabase | null> {
   });
 }
 
-function load(db: IDBDatabase | null, name: string): Promise<SavedHead | undefined> {
-  if (!db) return Promise.resolve(transient.get(name));
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readonly');
-    const read = tx.objectStore(STORE).get(name);
-    tx.oncomplete = () => resolve(read.result);
-    tx.onabort = () => reject(tx.error ?? read.error);
-  });
+async function safeOpenStore(): Promise<IDBDatabase | null> {
+  try {
+    return await openStore();
+  } catch (err) {
+    if (isNonFatalCustodyStorageError(err)) return null;
+    throw err;
+  }
+}
+
+async function load(
+  db: IDBDatabase | null,
+  name: string,
+): Promise<{ readonly row: SavedHead | undefined; readonly fromTransient: boolean }> {
+  const transRow = transient.get(name);
+  if (!db) return {row: transRow, fromTransient: true};
+  let dbRow: SavedHead | undefined;
+  try {
+    dbRow = await new Promise<SavedHead | undefined>((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readonly');
+      const read = tx.objectStore(STORE).get(name);
+      tx.oncomplete = () => resolve(read.result as SavedHead | undefined);
+      tx.onerror = tx.onabort = () => reject(tx.error ?? read.error ?? new Error('IndexedDB load aborted'));
+    });
+  } catch (err) {
+    if (isNonFatalCustodyStorageError(err)) return {row: transRow, fromTransient: true};
+    throw err;
+  }
+  if (!transRow) return {row: dbRow, fromTransient: false};
+  if (!dbRow) return {row: transRow, fromTransient: true};
+  const [dbHead, transHead] = await Promise.all([inspect(name, dbRow.raw), inspect(name, transRow.raw)]);
+  if (!dbHead) return {row: transRow, fromTransient: true};
+  if (!transHead) return {row: dbRow, fromTransient: false};
+  if (transHead.sequence > dbHead.sequence) return {row: transRow, fromTransient: true};
+  if (transHead.sequence === dbHead.sequence && transRow.witness && !dbRow.witness) {
+    return {row: transRow, fromTransient: true};
+  }
+  return {row: dbRow, fromTransient: false};
 }
 
 function replace(db: IDBDatabase | null, name: string, previous: SavedHead | undefined, next: SavedHead): Promise<boolean> {
@@ -90,7 +126,7 @@ function replace(db: IDBDatabase | null, name: string, previous: SavedHead | und
       replaced = true;
     };
     tx.oncomplete = () => resolve(replaced);
-    tx.onabort = () => reject(tx.error ?? read.error);
+    tx.onerror = tx.onabort = () => reject(tx.error ?? read.error ?? new Error('IndexedDB replace aborted'));
   });
 }
 
@@ -113,9 +149,10 @@ function result(head: Head | null, conflict: boolean): MailboxHeadResult {
 export async function readVerifiedMailboxHead(mailbox: string): Promise<Uint8Array | null> {
   const name = canonicalMailbox(mailbox);
   if (!name) return null;
-  const db = await openStore();
+  const db = await safeOpenStore();
   try {
-    const held = await heldProof(name, await load(db, name));
+    const {row} = await load(db, name);
+    const held = await heldProof(name, row);
     return held ? result(held.head, held.conflict).bytes : null;
   } finally { db?.close(); }
 }
@@ -126,10 +163,10 @@ export async function commitVerifiedMailboxHead(mailbox: string, bytes: Uint8Arr
   if (!name) return result(null, false);
   const incoming = bytes.byteLength <= MAX_RECORD_BYTES ? await inspect(name, bytes.slice()) : null;
   if (!incoming?.live) return result(null, false);
-  const db = await openStore();
+  const db = await safeOpenStore();
   try {
     for (;;) {
-      const row = await load(db, name);
+      const {row, fromTransient} = await load(db, name);
       const held = await heldProof(name, row);
       let next: SavedHead = {generation: crypto.randomUUID(), raw: incoming.raw};
       let conflict = false;
@@ -144,7 +181,22 @@ export async function commitVerifiedMailboxHead(mailbox: string, bytes: Uint8Arr
           } else if (incoming.expires <= old.expires) return result(old, false);
         }
       }
-      if (await replace(db, name, row, next)) return result(incoming, conflict);
+      if (fromTransient) {
+        if (transient.get(name)?.generation !== row?.generation) continue;
+        transient.set(name, next);
+        return result(incoming, conflict);
+      }
+      try {
+        if (await replace(db, name, row, next)) {
+          return result(incoming, conflict);
+        }
+      } catch (err) {
+        if (isNonFatalCustodyStorageError(err)) {
+          transient.set(name, next);
+          return result(incoming, conflict);
+        }
+        throw err;
+      }
     }
   } finally { db?.close(); }
 }

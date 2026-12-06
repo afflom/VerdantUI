@@ -11,6 +11,7 @@
  */
 
 import * as PushEngine from '../generated/studio/push-engine.mjs';
+import { isNonFatalCustodyStorageError } from './verdantRootIdentity';
 
 export const ENCRYPTED_CHAT_SCHEMA = 'verdant/encrypted-chat/1' as const;
 export const SUBSTRATE_PROFILE_SCHEMA = 'verdant/substrate-profile/1' as const;
@@ -115,6 +116,7 @@ export async function openChatPayload<T = Record<string, unknown>>(params: {
 const ARCHIVE_DB_NAME = 'verdant-encrypted-archive-v1';
 const ARCHIVE_STORE_NAME = 'sealed';
 const memoryArchive = new Map<string, SealedRecipientBox>();
+const memoryArchiveRetired = new Set<string>();
 
 export class EncryptedArchiveConflict extends Error {}
 
@@ -129,6 +131,7 @@ function openArchiveDb(): Promise<IDBDatabase> {
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error('IndexedDB archive open failed'));
+    req.onblocked = () => reject(new Error('IndexedDB archive open blocked'));
   });
 }
 
@@ -179,49 +182,124 @@ export async function saveEncryptedChatArchive(
       throw new EncryptedArchiveConflict('Encrypted archive changed before commit.');
     }
     memoryArchive.set(key, box);
-    for (const [key, marker] of markers) memoryArchive.set(key, marker);
-    for (const old of options.retireKeys ?? []) memoryArchive.delete(old);
+    memoryArchiveRetired.delete(key);
+    for (const [mk, marker] of markers) {
+      memoryArchive.set(mk, marker);
+      memoryArchiveRetired.delete(mk);
+    }
+    for (const old of options.retireKeys ?? []) {
+      memoryArchive.delete(old);
+      memoryArchiveRetired.add(old);
+    }
     options.committed?.(box.enc);
     return;
   }
-  const db = await openArchiveDb();
   let alreadyAdmitted = false;
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(ARCHIVE_STORE_NAME, 'readwrite', { durability: options.durability ?? 'default' });
-    const store = tx.objectStore(ARCHIVE_STORE_NAME);
-    let conflict = false;
-    const commit = () => {
-      store.put(box, key);
-      for (const [key, marker] of markers) store.put(marker, key);
-      for (const old of options.retireKeys ?? []) store.delete(old);
-    };
-    const checkVersion = () => {
-      if (options.expectedVersion === undefined) { commit(); return; }
-      const prior = store.get(key);
-      prior.onsuccess = () => {
-        if ((prior.result?.enc ?? null) === options.expectedVersion) commit();
-        else { conflict = true; tx.abort(); }
+  try {
+    const db = await openArchiveDb();
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        try {
+          db.close();
+        } catch {
+          // Ignore close error
+        }
+        resolve();
       };
-    };
-    if (guard) {
-      const marker = store.getKey(admissionMarkerKey(key));
-      marker.onsuccess = () => {
-        if (marker.result !== undefined) alreadyAdmitted = true;
-        else checkVersion();
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        try {
+          db.close();
+        } catch {
+          // Ignore close error
+        }
+        reject(err);
       };
-    } else checkVersion();
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onabort = tx.onerror = () => {
-      db.close();
-      reject(conflict ? new EncryptedArchiveConflict('Encrypted archive changed before commit.')
-        : tx.error ?? new Error('IndexedDB archive put failed'));
-    };
-  });
-  if (alreadyAdmitted) return verifyGuard();
-  options.committed?.(box.enc);
+      const tx = db.transaction(ARCHIVE_STORE_NAME, 'readwrite', { durability: options.durability ?? 'default' });
+      const store = tx.objectStore(ARCHIVE_STORE_NAME);
+      let conflict = false;
+      const commit = () => {
+        store.put(box, key);
+        for (const [mk, marker] of markers) store.put(marker, mk);
+        for (const old of options.retireKeys ?? []) store.delete(old);
+      };
+      const checkVersion = () => {
+        if (options.expectedVersion === undefined) { commit(); return; }
+        const prior = store.get(key);
+        prior.onsuccess = () => {
+          const priorEnc = memoryArchiveRetired.has(key)
+            ? null
+            : (memoryArchive.get(key)?.enc ?? (prior.result as SealedRecipientBox | undefined)?.enc ?? null);
+          if (priorEnc === options.expectedVersion) commit();
+          else { conflict = true; tx.abort(); }
+        };
+        prior.onerror = () => finishReject(prior.error ?? new Error('IndexedDB archive get failed'));
+      };
+      if (guard) {
+        if (memoryArchive.has(admissionMarkerKey(key))) {
+          alreadyAdmitted = true;
+          finishResolve();
+          return;
+        }
+        const marker = store.getKey(admissionMarkerKey(key));
+        marker.onsuccess = () => {
+          if (marker.result !== undefined && !memoryArchiveRetired.has(admissionMarkerKey(key))) {
+            alreadyAdmitted = true;
+          } else checkVersion();
+        };
+        marker.onerror = () => finishReject(marker.error ?? new Error('IndexedDB archive marker failed'));
+      } else checkVersion();
+      tx.oncomplete = finishResolve;
+      tx.onabort = tx.onerror = () => {
+        finishReject(
+          conflict
+            ? new EncryptedArchiveConflict('Encrypted archive changed before commit.')
+            : tx.error ?? new Error('IndexedDB archive put failed'),
+        );
+      };
+    });
+    if (alreadyAdmitted) return verifyGuard();
+    memoryArchive.delete(key);
+    memoryArchiveRetired.delete(key);
+    for (const [mk] of markers) {
+      memoryArchive.delete(mk);
+      memoryArchiveRetired.delete(mk);
+    }
+    for (const old of options.retireKeys ?? []) {
+      memoryArchive.delete(old);
+      memoryArchiveRetired.delete(old);
+    }
+    options.committed?.(box.enc);
+  } catch (err) {
+    if (err instanceof EncryptedArchiveConflict) throw err;
+    if (isNonFatalCustodyStorageError(err)) {
+      if (guard && memoryArchive.has(admissionMarkerKey(key))) return verifyGuard();
+      if (
+        memoryArchive.has(key) &&
+        options.expectedVersion !== undefined &&
+        options.expectedVersion !== memoryArchive.get(key)!.enc
+      ) {
+        throw new EncryptedArchiveConflict('Encrypted archive changed before commit.');
+      }
+      memoryArchive.set(key, box);
+      memoryArchiveRetired.delete(key);
+      for (const [mk, mv] of markers) {
+        memoryArchive.set(mk, mv);
+        memoryArchiveRetired.delete(mk);
+      }
+      for (const old of options.retireKeys ?? []) {
+        memoryArchive.delete(old);
+        memoryArchiveRetired.add(old);
+      }
+      options.committed?.(box.enc);
+      return;
+    }
+    throw err;
+  }
 }
 
 /**
@@ -234,22 +312,54 @@ export async function loadEncryptedChatArchive<T = unknown>(
   observedVersion?: (version: string | null) => void,
 ): Promise<T | null> {
   if (!hpkePrivateJwk?.d) return null;
+  if (memoryArchiveRetired.has(key)) {
+    observedVersion?.(null);
+    return null;
+  }
   let box: SealedRecipientBox | null = null;
-  if (typeof indexedDB === 'undefined') {
+  if (memoryArchive.has(key)) {
     box = memoryArchive.get(key) ?? null;
+  } else if (typeof indexedDB === 'undefined') {
+    box = null;
   } else {
     try {
       const db = await openArchiveDb();
       box = await new Promise<SealedRecipientBox | null>((resolve, reject) => {
+        let settled = false;
+        let resultBox: SealedRecipientBox | null = null;
+        const finishResolve = () => {
+          if (settled) return;
+          settled = true;
+          try {
+            db.close();
+          } catch {
+            // Ignore close error
+          }
+          resolve(resultBox);
+        };
+        const finishReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          try {
+            db.close();
+          } catch {
+            // Ignore close error
+          }
+          reject(err);
+        };
         const tx = db.transaction(ARCHIVE_STORE_NAME, 'readonly');
         const req = tx.objectStore(ARCHIVE_STORE_NAME).get(key);
-        req.onsuccess = () => resolve((req.result as SealedRecipientBox | undefined) ?? null);
-        req.onerror = () => reject(req.error ?? new Error('IndexedDB archive get failed'));
-        tx.oncomplete = () => db.close();
+        req.onsuccess = () => {
+          resultBox = (req.result as SealedRecipientBox | undefined) ?? null;
+        };
+        req.onerror = () => finishReject(req.error ?? new Error('IndexedDB archive get failed'));
+        tx.onerror = tx.onabort = () =>
+          finishReject(tx.error ?? req.error ?? new Error('IndexedDB archive get failed'));
+        tx.oncomplete = finishResolve;
       });
     } catch (error) {
-      if (strict) throw error;
-      return null;
+      if (strict && !isNonFatalCustodyStorageError(error)) throw error;
+      box = null;
     }
   }
   if (!box) { observedVersion?.(null); return null; }
@@ -271,35 +381,80 @@ export async function loadEncryptedChatArchive<T = unknown>(
 
 /** Capture a finite upper bound for a recovery scan even when another tab keeps appending. */
 export async function lastEncryptedArchiveKey(prefix: string): Promise<string | undefined> {
-  if (typeof indexedDB === 'undefined') {
-    let last: string | undefined;
-    for (const key of memoryArchive.keys()) if (key.startsWith(prefix) && (!last || key > last)) last = key;
-    return last;
+  let memLast: string | undefined;
+  for (const key of memoryArchive.keys()) {
+    if (key.startsWith(prefix) && !memoryArchiveRetired.has(key) && (!memLast || key > memLast)) {
+      memLast = key;
+    }
   }
-  const db = await openArchiveDb();
+  if (typeof indexedDB === 'undefined') {
+    return memLast;
+  }
+  let idbLast: string | undefined;
   try {
-    const range = IDBKeyRange.bound(prefix, prefix + '\uffff', true, true);
-    return await new Promise<string | undefined>((resolve, reject) => {
-      const request = db.transaction(ARCHIVE_STORE_NAME).objectStore(ARCHIVE_STORE_NAME).openKeyCursor(range, 'prev');
-      request.onsuccess = () => resolve(request.result ? String(request.result.key) : undefined);
-      request.onerror = () => reject(request.error);
-    });
-  } finally { db.close(); }
+    const db = await openArchiveDb();
+    try {
+      const range = IDBKeyRange.bound(prefix, prefix + '\uffff', true, true);
+      idbLast = await new Promise<string | undefined>((resolve, reject) => {
+        const tx = db.transaction(ARCHIVE_STORE_NAME, 'readonly');
+        const request = tx.objectStore(ARCHIVE_STORE_NAME).openKeyCursor(range, 'prev');
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) {
+            resolve(undefined);
+            return;
+          }
+          const k = String(cursor.key);
+          if (memoryArchiveRetired.has(k)) {
+            cursor.continue();
+            return;
+          }
+          resolve(k);
+        };
+        request.onerror = () => reject(request.error);
+        tx.onerror = tx.onabort = () => reject(tx.error ?? request.error ?? new Error('IndexedDB key cursor failed'));
+      });
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    if (!isNonFatalCustodyStorageError(err)) throw err;
+  }
+  if (idbLast && memLast) return idbLast > memLast ? idbLast : memLast;
+  return idbLast ?? memLast;
 }
 
 /** Enumerate one bounded page of local encrypted records without decrypting the other rooms. */
 export async function listEncryptedArchiveKeys(prefix: string, after = '', limit = 16): Promise<string[]> {
   const lower = after.startsWith(prefix) ? after : prefix;
+  const memKeys = [...memoryArchive.keys()].filter(
+    (key) => key.startsWith(prefix) && key > lower && !memoryArchiveRetired.has(key),
+  );
   if (typeof indexedDB === 'undefined') {
-    return [...memoryArchive.keys()].filter(key => key.startsWith(prefix) && key > lower).sort().slice(0, limit);
+    return memKeys.sort().slice(0, limit);
   }
-  const db = await openArchiveDb();
+  let idbKeys: string[] = [];
   try {
-    const range = IDBKeyRange.bound(lower, prefix + '\uffff', true, true);
-    return await new Promise<string[]>((resolve, reject) => {
-      const read = db.transaction(ARCHIVE_STORE_NAME).objectStore(ARCHIVE_STORE_NAME).getAllKeys(range, limit);
-      read.onsuccess = () => resolve(read.result.map(String));
-      read.onerror = () => reject(read.error);
-    });
-  } finally { db.close(); }
+    const db = await openArchiveDb();
+    try {
+      const range = IDBKeyRange.bound(lower, prefix + '\uffff', true, true);
+      idbKeys = await new Promise<string[]>((resolve, reject) => {
+        const tx = db.transaction(ARCHIVE_STORE_NAME, 'readonly');
+        const read = tx.objectStore(ARCHIVE_STORE_NAME).getAllKeys(range, limit + memoryArchiveRetired.size);
+        read.onsuccess = () => resolve(read.result.map(String));
+        read.onerror = () => reject(read.error);
+        tx.onerror = tx.onabort = () => reject(tx.error ?? read.error ?? new Error('IndexedDB getAllKeys failed'));
+      });
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    if (!isNonFatalCustodyStorageError(err)) throw err;
+  }
+  const merged = new Set<string>();
+  for (const k of idbKeys) {
+    if (!memoryArchiveRetired.has(k)) merged.add(k);
+  }
+  for (const k of memKeys) merged.add(k);
+  return [...merged].sort().slice(0, limit);
 }

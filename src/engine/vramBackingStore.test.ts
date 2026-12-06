@@ -1451,3 +1451,34 @@ test('streamUrlToVramBacking never hangs if OPFS move() stalls during verificati
   assert.ok(stages.some((s) => s.includes('Verifying model file integrity')));
   assert.ok(stages.some((s) => s.includes('Committing local cache')));
 });
+
+test('inspectOpfsVramStorage settles promptly when navigator.storage.estimate/persisted hang', async () => {
+  const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const { dir } = createMockOpfsDir();
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      storage: {
+        estimate: () => new Promise<StorageEstimate>(() => {}),
+        persisted: () => new Promise<boolean>(() => {}),
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+
+  try {
+    const started = Date.now();
+    const snap = await inspectOpfsVramStorage(dir, { storageTimeoutMs: 50 });
+    const elapsedMs = Date.now() - started;
+    assert.ok(elapsedMs < 500, `Expected inspectOpfsVramStorage to settle within 500ms, took ${elapsedMs}ms`);
+    assert.equal(snap.usageBytes, 0);
+    assert.equal(snap.quotaBytes, 0);
+    assert.equal(snap.persisted, false);
+  } finally {
+    if (origNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
+    } else {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  }
+});
